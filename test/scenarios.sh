@@ -5,11 +5,11 @@
 # The numbers follow the design notes (docs/design.md): e00 is the exploration in
 # test/explore/e00.sh, e13 and e17 were not run and are listed in docs/scenarios.md.
 set -u
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 . test/lib.sh
 
-# fresh [options for `etcdduet up`]: a new pair, A lead and B follow
-fresh() { UP_EXTRA="$*"; rig_up || { bad "could not build the pair ($*)"; return 1; }; }
+# fresh: a new pair, A lead and B follow (with the options in ETCDDUET_UP_EXTRA, if any)
+fresh() { rig_up || { bad "could not build the pair"; return 1; }; }
 J() { jf "$2" < "$WORK/$1.json"; }
 ind() { sed 's/^/  | /'; }
 # line: the one line of etcdctl output that matters, shortened
@@ -430,7 +430,7 @@ e14() { echo "== e14 (control) two independent clusters and etcdctl make-mirror 
   [ -s "$WORK/secret" ] || $E secret --host "$IP_A" --host "$IP_B" --out "$WORK/secret" >/dev/null
   node_up a lead >/dev/null 2>&1 && node_up b lead >/dev/null 2>&1 || { bad "two leads"; return; }
   # the mirror process runs next to the destination (in B's container) and watches the source A across the link
-  mirror() { $CT exec -e "ETCDCTL_ENDPOINTS=https://$IP_A:2379" ed-b etcdctl make-mirror --dest-cacert=/etc/etcdduet/ca.crt --dest-cert=/etc/etcdduet/root.crt --dest-key=/etc/etcdduet/root.key --dest-insecure-transport=false "$@" "https://127.0.0.1:2379" > "$WORK/mirror.out" 2>&1 & pid=$!; }
+  mirror() { $CT exec -e "ETCDCTL_ENDPOINTS=https://$IP_A:2379" ed-b etcdctl make-mirror --dest-cacert=/etc/etcdduet/ca.crt --dest-cert=/etc/etcdduet/root.crt --dest-key=/etc/etcdduet/root.key --dest-insecure-transport=false "https://127.0.0.1:2379" > "$WORK/mirror.out" 2>&1 & pid=$!; }
   kv() { qs "$1" get "$2" -w json | python3 -c 'import json, sys
 k = (json.load(sys.stdin).get("kvs") or [{}])[0]
 print("version %s, mod_revision %s, lease %s" % (k.get("version"), k.get("mod_revision"), k.get("lease", 0)) if k else "no such key")'; }
@@ -476,7 +476,7 @@ e15() { local n=${E15_KEYS:-100000}
 }
 
 e16() { echo "== e16 TLS and authentication: what is refused, and where the secrets are"
-  local out rc pw f bad_files before
+  local out rc pw f bad_files before o
   fresh || return
   out=$($P try a get --cert none --key x); echo "  a client without a certificate: $out"
   case "$out" in 200*) bad "a client without a certificate was let in";; *) ok "refused in the TLS handshake";; esac
@@ -511,10 +511,12 @@ PY
   echo "  -- a follow that was given another secret file"
   $CT rm -f ed-b >/dev/null; $CT volume rm -f ed-b-data >/dev/null; rm -rf "$WORK/conf-b"
   before=$(q a member list | sort)
-  out=$($E up --name ed-b --conf "$WORK/conf-b" --role follow $(node_opts b | sed "s|$WORK/secret|$WORK/other/secret|") 2>&1); rc=$?
+  read -ra o <<< "$(node_opts b | sed "s|$WORK/secret|$WORK/other/secret|")"
+  out=$($E up --name ed-b --conf "$WORK/conf-b" --role follow "${o[@]}" 2>&1); rc=$?
   [ $rc != 0 ] && [ "$(q a member list | sort)" = "$before" ] && ok "it cannot join, and the lead's member list is unchanged: $(echo "$out" | tail -1 | cut -c1-200)" || bad "follow with a foreign secret (rc=$rc): $out"
   rm -rf "$WORK/conf-b" "$WORK/other"
-  chmod 644 "$WORK/secret"; out=$($E up --name ed-b --conf "$WORK/conf-b" --role follow $(node_opts b) 2>&1); rc=$?; chmod 600 "$WORK/secret"
+  read -ra o <<< "$(node_opts b)"
+  chmod 644 "$WORK/secret"; out=$($E up --name ed-b --conf "$WORK/conf-b" --role follow "${o[@]}" 2>&1); rc=$?; chmod 600 "$WORK/secret"
   [ $rc = 2 ] && ok "a secret file that others can read is not used: $(echo "$out" | cut -c1-140 | sed "s|$WORK|.work|g")" || bad "secret file mode 644 accepted (rc=$rc)"
   rm -rf "$WORK/conf-b"
   node_up b follow > "$WORK/up-b.out" 2>&1 || bad "follow with the right secret: $(cat "$WORK/up-b.out")"
@@ -551,7 +553,7 @@ PY
   id1=$($CT image inspect -f '{{.Id}}' "$IMG" 2>/dev/null)
   [ $rc = 0 ] && [ -n "$id1" ] && ok "the image was removed from this machine and loaded again from the bundle in $(( $(ms) - t0 )) ms (id before $(echo "$id0" | cut -c8-19), after $(echo "$id1" | cut -c8-19))" || bad "load (rc=$rc)"
   [ "$("$WORK/bin/etcdduet" --version)" = "$($E --version)" ] && ok "the etcdduet from the bundle runs: $("$WORK/bin/etcdduet" --version)" || bad "bundled tool"
-  rm -rf "$WORK/bin" "$f"
+  rm -rf "${WORK:?}/bin" "$f"
   fresh && ok "a pair starts from the loaded image" || bad "pair from the loaded image"
 }
 
@@ -615,7 +617,8 @@ ALL="e01 e02 e03 e04 e05 e06 e07 e08 e09 e10 e11 e12 e14 e15 e16 e19 e20 e21"
 T_START=$(ms)
 header
 REPEATS=""
-for t in ${*:-$ALL}; do
+if [ $# -gt 0 ]; then TODO=("$@"); else read -ra TODO <<< "$ALL"; fi
+for t in "${TODO[@]}"; do
   case " $ALL " in *" $t "*) ;; *) echo "unknown scenario: $t (have: $ALL)"; exit 2;; esac
   _n=0
   while :; do

@@ -55,8 +55,7 @@ node_opts() { # the options that describe node a|b on the rig
   echo "--advertise $ip --peer $pip --secret-file $WORK/secret --data $data --network $lan --network $link --publish 127.0.0.1:$port:2379 --publish 127.0.0.1:$((port + 1)):2380 --peer-probe 127.0.0.1:$((pport + 1)) $UP_EXTRA"
 }
 # node_up a|b lead|follow [more options]: the real `etcdduet up`
-# shellcheck disable=SC2046
-node_up() { local n=$1 r=$2; shift 2; $E up --name "ed-$n" --conf "$WORK/conf-$n" --role "$r" $(node_opts "$n") "$@"; }
+node_up() { local n=$1 r=$2 o; shift 2; read -ra o <<< "$(node_opts "$n")"; $E up --name "ed-$n" --conf "$WORK/conf-$n" --role "$r" "${o[@]}" "$@"; }
 Ea() { local c=$1; shift; $E "$c" --name ed-a --conf "$WORK/conf-a" "$@"; }
 Eb() { local c=$1; shift; $E "$c" --name ed-b --conf "$WORK/conf-b" "$@"; }
 
@@ -103,8 +102,7 @@ same_index() {
 }
 
 wait_healthy() {
-  local i
-  for i in $(seq 60); do
+  for _ in $(seq 60); do
     Ea status >/dev/null 2>&1 && return 0
     sleep 0.5
   done
@@ -115,13 +113,17 @@ rig_nets() {
   # --internal: a network without a way out, which the runtime therefore cannot use for a published port.
   # Without it, in about one rig in five, taking the link network off a node also cut the host off from that
   # node's published ports until the network was connected again (Docker Desktop 29.7.2).
-  $CT network create --internal --subnet "$LINK_SUBNET" ed-link >/dev/null || return 1
-  $CT network create ed-lan-a >/dev/null || return 1
-  $CT network create ed-lan-b >/dev/null || return 1
+  # Podman routes between its networks unless they are created isolated (seen with Podman 4.9.3; Docker does
+  # not): a node taken off the link would still reach the other through its own network's gateway.
+  local iso=""; [ "$CT" = docker ] || iso="--opt isolate=true"
+  $CT network create --internal $iso --subnet "$LINK_SUBNET" ed-link >/dev/null || return 1
+  $CT network create $iso ed-lan-a >/dev/null || return 1
+  $CT network create $iso ed-lan-b >/dev/null || return 1
 }
 
 # rig_up: fresh networks, fresh volumes, A lead and B follow. Prints nothing; the times of the two
 # `up` commands are left in T_UP_A and T_UP_B (ms).
+# shellcheck disable=SC2034  # T_UP_A and T_UP_B are read by test/scenarios.sh, which sources this file
 rig_up() {
   local t0
   rig_down; mkdir -p "$WORK"
@@ -141,6 +143,7 @@ rig_up() {
 # incoming connection. That is the runtime and not what a scenario tests, so should it happen again, linkcut
 # reports it (RIG_FAULT=1, status 1), the scenario gives up and the main loop repeats it. The log says so.
 RIG_FAULT=0
+# shellcheck disable=SC2034  # RIG_FAULT is read by the main loop of test/scenarios.sh, which sources this file
 ports_ok() {
   local n out
   for n in a b; do
@@ -151,8 +154,15 @@ ports_ok() {
     RIG_FAULT=1; return 1
   done
 }
-linkcut() { $CT network disconnect ed-link ed-a 2>/dev/null; $CT network disconnect ed-link ed-b 2>/dev/null; sleep 0.2; ports_ok; }
-linkheal() { $CT network connect --ip "$IP_B" ed-link ed-b 2>/dev/null; $CT network connect --ip "$IP_A" ed-link ed-a 2>/dev/null; return 0; }
+# On Podman only the follow leaves the link. With both nodes taken off, the load client's connection to the lead's
+# published port was closed at the moment of the cut (e04 and e05 on the CI runner, Podman 4.9.3), which a cut
+# wire does not do; the lead's container is now left alone. With the networks isolated, taking one node off the
+# link is a complete cut there.
+linkcut() {
+  [ "$CT" = docker ] && { $CT network disconnect ed-link ed-a 2>/dev/null; }
+  $CT network disconnect ed-link ed-b 2>/dev/null; sleep 0.2; ports_ok
+}
+linkheal() { $CT network connect --ip "$IP_B" ed-link ed-b 2>/dev/null; [ "$CT" = docker ] && $CT network connect --ip "$IP_A" ed-link ed-a 2>/dev/null; return 0; }
 # abandon: what a scenario does when linkcut reports a rig fault: stop its background clients, put the link back
 abandon() { local j; j=$(jobs -p); [ -z "$j" ] || kill $j 2>/dev/null; wait 2>/dev/null; linkheal; return 1; }
 

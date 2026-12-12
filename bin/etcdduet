@@ -564,6 +564,10 @@ def setup(args):
             opts[k] = json.loads(v)
         except ValueError:
             opts[k] = v
+    # A host directory that does not exist yet: Docker creates it, Podman 4.9.3 refuses to start the
+    # container ("statfs ...: no such file or directory"). Create it here, readable by its owner only.
+    if args.data and args.data.startswith("/") and not os.path.isdir(args.data):
+        os.makedirs(args.data, mode=0o700)
     os.makedirs(node.mnt, exist_ok=True)
     os.chmod(node.conf, 0o700)
     os.chmod(node.mnt, 0o700)

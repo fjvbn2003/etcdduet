@@ -67,6 +67,26 @@ made on the day it is published, and this heading then gets that date.
 - `Makefile` (`make lint`, `make test`, `make explore`, `make clean`) and a
   CI workflow that has never run.
 
+### Fixed after the first CI run (2026-12-12)
+
+The first run on GitHub's x86_64 runners (Docker and Podman 4.9.3) found
+these. Docker passed all 143 checks; Podman failed 3; ShellCheck warned.
+
+- `up --data /host/dir` failed on Podman when the directory did not exist
+  ("statfs ...: no such file or directory"); Docker creates it. `up` now
+  creates a missing host directory, mode 0700.
+- Test rig on Podman: cutting the link took both nodes off it, and the load
+  client's connection to the lead's published port was closed at that
+  moment (e04: first failed write at the cut instead of the kill; e05: one
+  failed write). On Podman only the follow leaves the link now, and the
+  rig's networks are created with `isolate=true` so that this is a complete
+  cut.
+- Test scripts: the `fresh` helper reset `ETCDDUET_UP_EXTRA` to empty, so
+  the variable had no effect. ShellCheck warnings (the development host had
+  no ShellCheck): `cd` without a check, options split from an unquoted
+  command substitution, `rm -rf` on a path built from a variable that could
+  be empty, an unused loop variable, an unused function argument.
+
 ### Changed from the design draft
 
 - `promote` does not use etcd's `--force-new-cluster`. On etcd 3.7.4 a
