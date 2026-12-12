@@ -1,0 +1,114 @@
+# Changelog
+
+All notable changes to etcdduet are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version
+numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+While the version is 0.x, any release may change commands, options or output.
+
+## [Unreleased]
+
+Nothing yet.
+
+## [0.1.0] - not tagged yet
+
+The first version. As of 2026-12-11 the code and the measurements below are
+complete and the repository has not been published. The tag `v0.1.0` will be
+made on the day it is published, and this heading then gets that date.
+
+### Added
+
+- `secret`: a private CA, one certificate for both members, a root client
+  certificate, a client certificate for applications and root's password, in
+  one file of mode 0600. Made with the host's `openssl` (OpenSSL or
+  LibreSSL); the CA's key is not kept.
+- `up`: starts one node. The first time as `--role lead` (creates the
+  cluster in a container without a network, enables authentication, then
+  starts it for real) or `--role follow` (joins the peer's cluster as a
+  learner). Later it restarts the node as whatever it was, after `guard`.
+- `guard`: refuses to start a lead when the peer leads a newer generation or
+  another cluster, or cannot be asked (`--when-peer-unreachable refuse|start`,
+  `--wait-peer`). A peer whose etcd serves no client yet is asked through its
+  peer port.
+- `status`: roles, generation, lag in raft entries, a marker write timed
+  until it is readable on the follow, certificate expiry, old directories;
+  `--json`. Exit 0 HEALTHY, 1 DEGRADED.
+- `verify`: compares both nodes at one revision with serializable reads,
+  page by page (`--keys-only`, `--prefix`, `--page`, `--wait`, `--json`).
+  `--hash` compares etcd's history hash instead, computing the follow's side
+  offline from a snapshot.
+- `switch`: planned exchange of roles, run on the follow (promote this
+  learner, move the leadership here, remove the old lead). It can be run
+  again after an interruption. `rejoin --yes` on the old lead completes the
+  exchange.
+- `promote --accept-data-loss`: builds a new one-member cluster from the
+  follow's snapshot, or from its database file when it does not answer;
+  `--bump-revision`.
+- `rejoin --yes`: makes a node the follow of its peer on a new directory and
+  keeps the old one. `salvage` lists what an old directory holds that was
+  written after the promote.
+- `settle`: waits until a node's etcd answers and, for a follow, gives the
+  lead one small write a second to commit meanwhile. For containers started
+  by something other than `etcdduet up`; the Quadlet unit runs it after
+  every start.
+- `backup`, `ctl`, `down`, `quadlet`.
+- `bundle` and `load`: the etcd image and the tool as one file with
+  checksums, for a server without a registry.
+- `version` and `--version`: the tool, Python, the runtime, the image with
+  its id and digest, and the etcd version inside it.
+- TLS with client certificates on both ports and authentication are always
+  on. The peer port accepts the node certificate only. Passwords and keys are
+  kept in files of mode 0600 and never put on a command line.
+- With Docker (log drivers `json-file` and `local`) the containers are
+  created with a log limit of three files of 50 MB.
+- Tests: `test/scenarios.sh` (18 scenarios), `test/explore/e00.sh` (the
+  exploration that settled how `promote` works), `test/probe.py` (the
+  application's side of the tests). Every run prints the tool version, the
+  host, the runtime, the image id and digest and the etcd version at its top.
+- `Makefile` (`make lint`, `make test`, `make explore`, `make clean`) and a
+  CI workflow that has never run.
+
+### Changed from the design draft
+
+- `promote` does not use etcd's `--force-new-cluster`. On etcd 3.7.4 a
+  learner's data directory started with that flag ends in
+  `panic: removed all voters` (see
+  [docs/design.md](docs/design.md#what-was-explored-first-e00)). `promote`
+  restores a snapshot into a new one-member cluster instead, so the promoted
+  node has a new cluster ID.
+- `switch` is run on the follow and makes that node the lead; the old lead
+  comes back with `rejoin --yes`. The draft, and the first implementation,
+  let `switch` run on either node and bring the old lead back itself. Then
+  the new lead's own state file still said "follow", and `guard` lets a
+  follow start without asking anybody
+  ([docs/design.md](docs/design.md#switch)).
+- `guard` asks the peer's port 2380 when the peer's etcd serves no client.
+  Without that, a pair that lost power on both servers could not start: the
+  follow serves nothing until its lead is back, and the lead waited for the
+  follow's answer.
+- The peer port accepts only the node certificate (`allowed-cn`) and does not
+  compare the certificate's names with the caller's address. Without the
+  first, the application certificate was accepted there; with etcd's default
+  for the second, a connection that arrives through a port forwarder is
+  refused.
+- While a follow joins or restarts, the tool writes the key
+  `__etcdduet__/join` on the lead once a second. On an idle lead, a follow
+  that is sent the whole database otherwise never answers
+  ([docs/scenarios.md](docs/scenarios.md#e21)).
+
+### Tested with
+
+- etcd 3.7.4 (`gcr.io/etcd-development/etcd:v3.7.4`, linux/arm64), Docker
+  29.7.2 (Docker Desktop) on macOS, Darwin 25.5.0, arm64; Python 3.9.6, bash
+  3.2.57, LibreSSL 3.3.6. Both nodes as containers on that one host.
+- 18 scenarios, 143 checks: 143 passed and 0 failed in each of two
+  consecutive runs (977 s and 983 s), 2026-12-10 UTC. Logs in
+  [`test/results/`](test/results/README.md), explained in
+  [docs/scenarios.md](docs/scenarios.md).
+- The exploration e00 and scenario e15 with 1,000,000 keys were run
+  separately; their logs are in the same directory.
+
+### Not measured
+
+Linux, Podman, x86_64, SELinux, the Quadlet unit under systemd, two real
+hosts, etcd versions other than 3.7.4, `shellcheck`, the CI workflow. See
+[docs/scenarios.md](docs/scenarios.md#not-measured).

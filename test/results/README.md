@@ -1,0 +1,49 @@
+# Test results
+
+Complete, unedited output of the test scripts (the last line, `exit N`, is
+the script's exit status, added by the shell that ran it). Every number in the README
+files and in [docs/scenarios.md](../../docs/scenarios.md) is in one of these
+files. A file name says which version of the tool, which architecture and
+which runtime it was made with; its first lines repeat that and add the
+image digest and the etcd version.
+
+| File | What | When (UTC) | Result |
+|---|---|---|---|
+| [`0.1.0-arm64-docker-run1.log`](0.1.0-arm64-docker-run1.log) | All 18 scenarios | 2026-12-10 21:09 | 143 passed, 0 failed, 977 s |
+| [`0.1.0-arm64-docker-run2.log`](0.1.0-arm64-docker-run2.log) | All 18 scenarios again, right after run 1, same code | 2026-12-10 21:26 | 143 passed, 0 failed, 983 s |
+| [`0.1.0-arm64-docker-e15-1m.log`](0.1.0-arm64-docker-e15-1m.log) | Scenario e15 with 1,000,000 keys (`E15_KEYS=1000000 test/scenarios.sh e15`) | 2026-12-10 21:42 | 8 passed, 0 failed, 334 s |
+| [`0.1.0-arm64-docker-e00.log`](0.1.0-arm64-docker-e00.log) | The exploration that settled how `promote` works (`make explore`): plain etcd, no TLS, no checks | 2026-12-10 21:48 | the findings are in [docs/scenarios.md](../../docs/scenarios.md#e00) |
+| [`0.1.0-arm64-docker-run0-bridge-link.log`](0.1.0-arm64-docker-run0-bridge-link.log) | All 18 scenarios on the rig as it was before its link network was made internal. Same tool, same scenarios. Kept as the example of the rig's safeguard: three scenarios were repeated | 2026-12-10 20:28 | 143 passed, 0 failed, 1135 s; e08, e10 and e11 repeated |
+
+All of them: etcdduet 0.1.0, etcd 3.7.4
+(`gcr.io/etcd-development/etcd@sha256:47d217be8ec4ca943954b5f4bf8029ee9bc0ffb05fbe2a44d579a1f640e03ed4`),
+Docker 29.7.2 on macOS (Darwin 25.5.0, arm64), both nodes as containers on
+that one host.
+
+## Reading a log
+
+- `ok` and `FAIL` lines are checks; lines without either are measurements or
+  quoted output. Lines starting with `|` are printed by `etcdduet` itself.
+- `REPO` stands for the path of the checkout: the scripts print it that way.
+- Each log says, at its top and at its end, how many containers of other
+  projects were running on the host. They share its CPU and disk, so timings
+  differ between runs for reasons that have nothing to do with etcd.
+- The line "scenarios repeated because the runtime's port forwarding failed"
+  belongs to a safeguard of the rig that is explained in
+  [docs/scenarios.md](../../docs/scenarios.md#rig).
+- Certificates, keys and passwords in these runs were made for the run and
+  deleted with it. None of them is in a log: scenario e16 searches for them.
+
+## What is not here
+
+Runs on Linux, with Podman, on x86_64, with SELinux, under systemd, between
+two real servers, or with another etcd version. None was made. See
+[Not measured](../../docs/scenarios.md#not-measured).
+
+## Adding a result
+
+```sh
+make test > test/results/VERSION-ARCH-RUNTIME-runN.log 2>&1
+```
+
+Add a row to the table. Do not edit a saved log.

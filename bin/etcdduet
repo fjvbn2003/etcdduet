@@ -1,0 +1,1850 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT-0
+"""etcdduet: etcd on two servers, one voting member and one learner, switched by hand.
+
+Two nodes cannot form a quorum, so nothing here fails over by itself. One
+server (the lead) runs the only voting member of an etcd cluster; the other
+(the follow) runs a learner that receives every write but does not vote.
+etcdduet starts each node in a container with TLS and authentication on,
+shows whether a write on the lead really reaches the follow (`status`),
+swaps the two roles without losing a write (`switch`), rebuilds a one-member
+cluster from the follow's copy when the lead is gone (`promote`), turns a
+returned old lead into a learner of the new one while keeping its old data
+directory (`rejoin`), refuses to start an old lead next to a newer one
+(`guard`), and compares the two key spaces (`verify`).
+
+The etcd image has no shell. etcdduet runs `etcdctl` and `etcdutl` directly
+(`podman exec`, `podman run`), so the host needs a container runtime and
+Python, and `openssl` on the one machine where `etcdduet secret` is run.
+
+Python 3.6+ standard library only.
+"""
+import argparse
+import base64
+import concurrent.futures
+import hashlib
+import http.client
+import io
+import json
+import os
+import platform
+import queue
+import re
+import secrets
+import shlex
+import shutil
+import ssl
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import uuid
+
+VERSION = "0.1.0"
+DEFAULT_IMAGE = "gcr.io/etcd-development/etcd:v3.7.4"
+CONF = "/etc/etcdduet"              # where the node's settings and certificates are mounted
+DATA = "/etcd-data"                 # where the data volume is mounted; one directory per generation below it
+CPORT, PPORT = 2379, 2380           # etcd's ports inside the container
+KEYS = "__etcdduet__/"              # the keys this tool writes into the key space
+KEY_GEN = KEYS + "gen"              # which generation this cluster is, and which node leads it
+KEY_MARK = KEYS + "marker"          # written by `status` on the lead, read on the follow
+KEY_JOIN = KEYS + "join"            # written on the lead while a follow joins, to give the cluster something to commit
+KEY_SWITCH = KEYS + "switch"        # exists only while a `switch` is under way: where it is going
+HOST_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,255}$")
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
+BUMP = 1000000                      # how far `promote` moves the revision forward by default
+NODE_CN = "etcdduet-node"           # common name of the certificate both members use; the peer port accepts no other
+TLS_FILES = ("ca.crt", "node.crt", "node.key", "root.crt", "root.key", "client.crt", "client.key")
+
+
+def die(msg, code=2):
+    print("etcdduet: " + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def say(msg=""):
+    sys.stdout.write(msg + "\n")
+    sys.stdout.flush()
+
+
+class EtcdError(Exception):
+    """etcd could not be asked, or it refused."""
+
+    def __init__(self, where, msg):
+        Exception.__init__(self, "%s: %s" % (where, msg))
+        self.where, self.msg = where, msg
+
+
+def write_private(path, text, mode=0o600):
+    """Create or replace a file that only its owner may read. The mode is set before any content is written."""
+    tmp = path + ".new"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def url(host, port):
+    return "https://%s:%d" % ("[%s]" % host if ":" in host else host, port)
+
+
+def now_utc():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def wait_for(fn, seconds, step=0.2):
+    """Call fn until it returns something true. Returns (result, seconds waited)."""
+    t0 = time.monotonic()
+    while True:
+        r = fn()
+        el = time.monotonic() - t0
+        if r or el >= seconds:
+            return r, el
+        time.sleep(step)
+
+
+def why(p):
+    """The most useful line of a failed command: etcdctl's `Error:` line if there is one."""
+    text = (p.stderr or b"").decode("utf-8", "replace") + (p.stdout or b"").decode("utf-8", "replace")
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip() and ln.strip() != "null"]
+    for ln in reversed(lines):
+        if ln.startswith("Error: "):
+            return ln[7:][:300]
+    for ln in reversed(lines):
+        if not ln.startswith("{"):
+            return ln[:300]
+    for ln in reversed(lines):
+        try:
+            j = json.loads(ln)
+            return str(j.get("error") or j.get("msg"))[:300]
+        except ValueError:
+            pass
+    return "exit %d" % p.returncode
+
+
+# ---------------------------------------------------------------- the node: its config directory and its container
+
+class Node:
+    """One node as this host sees it: the runtime, the container, and the state file next to its settings."""
+
+    def __init__(self, args, need_state=True):
+        self.rt = args.runtime
+        self.name = args.name
+        if not NAME_RE.match(self.name):
+            die("--name %r is not a container name" % self.name)
+        self.conf = os.path.abspath(os.path.expanduser(getattr(args, "conf", None)
+                                                       or os.path.join("~/.config/etcdduet", self.name)))
+        self.mnt = os.path.join(self.conf, "mount")
+        self._running = None
+        self.st = {}
+        p = os.path.join(self.conf, "state.json")
+        if os.path.exists(p):
+            with open(p) as f:
+                self.st = json.load(f)
+        elif need_state:
+            die("no node named %s is set up here (%s is missing). Start one with `etcdduet up`." % (self.name, p), 2)
+
+    def save(self):
+        write_private(os.path.join(self.conf, "state.json"), json.dumps(self.st, indent=1, sort_keys=True) + "\n")
+
+    # -- the container
+    def run(self, *argv, **kw):
+        return subprocess.run([self.rt] + list(argv), stdin=kw.pop("stdin", subprocess.DEVNULL), stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, **kw)
+
+    def container(self, name=None):
+        """running, exited, created, ... or "" when there is no such container."""
+        p = self.run("inspect", "-f", "{{.State.Status}}", name or self.name)
+        return p.stdout.decode().strip() if p.returncode == 0 else ""
+
+    def running(self):
+        if self._running is None:
+            self._running = self.container() == "running"
+        return self._running
+
+    def forget(self):
+        self._running = None
+
+    def z(self):
+        """SELinux relabelling is a Linux Podman matter; Docker and macOS reject or ignore the option. Lower-case z:
+        the helper containers of this tool mount the same directories while the node is running."""
+        return "z" if self.rt == "podman" and sys.platform.startswith("linux") else ""
+
+    def mounts(self, data=True, rw_conf=False):
+        z = self.z()
+        m = ["-v", "%s:%s:%s" % (self.mnt, CONF, ",".join(x for x in ("rw" if rw_conf else "ro", z) if x))]
+        if data:
+            d = self.st["data"]
+            m += ["-v", "%s:%s%s" % (d, DATA, ":z" if z and d.startswith("/") else "")]
+        return m
+
+    def helper_nets(self):
+        """The node's networks for a helper container: the same networks, without the node's fixed address."""
+        out = []
+        for n in self.st.get("network") or []:
+            m = re.match(r"^name=([^,]+)", n)
+            out += ["--network", m.group(1) if m else n.split(":")[0]]
+        return out
+
+    def ctl_env(self, endpoint=None):
+        """etcdctl's settings as environment variables: root's certificate, and the endpoint.
+
+        They are set on the node's container, so `exec NAME etcdctl ...` is root on that node. etcdctl refuses to
+        run when a flag repeats one of its environment variables, so this tool never passes these as flags.
+        """
+        return ["-e", "ETCDCTL_ENDPOINTS=" + (endpoint or url("127.0.0.1", CPORT)), "-e", "ETCDCTL_CACERT=%s/ca.crt" % CONF,
+                "-e", "ETCDCTL_CERT=%s/root.crt" % CONF, "-e", "ETCDCTL_KEY=%s/root.key" % CONF]
+
+    def run_cmd(self, config="etcd.json", name=None, isolated=False):
+        """The command that creates the node's container. No restart policy: a restart must pass `guard` first."""
+        cmd = [self.rt, "run", "-d", "--name", name or self.name, "--stop-timeout", "30"] + self.log_opts()
+        if isolated:
+            cmd += ["--network", "none"]
+        else:
+            for n in self.st.get("network") or []:
+                cmd += ["--network", n]
+            for p in self.st["publish"]:
+                cmd += ["-p", p]
+        return cmd + self.mounts() + self.ctl_env() + [self.st["image"], "etcd", "--config-file", "%s/%s" % (CONF, config)]
+
+    def log_opts(self):
+        """A size limit for the container's log, where the runtime's log driver is known to take one.
+
+        etcd can write a great deal in a short time (docs/scenarios.md, e21: more than 100 MB a minute). Docker's
+        json-file and local drivers keep everything unless told otherwise. Podman and other drivers are left alone.
+        """
+        if os.path.basename(self.rt) != "docker":
+            return []
+        if not hasattr(self, "_logdrv"):
+            p = self.run("info", "--format", "{{.LoggingDriver}}")
+            self._logdrv = p.stdout.decode().strip() if p.returncode == 0 else ""
+        return ["--log-opt", "max-size=50m", "--log-opt", "max-file=3"] if self._logdrv in ("json-file", "local") else []
+
+    def endpoint(self, where):
+        return url("127.0.0.1", CPORT) if where == "local" else url(self.st["peer"], self.st["client_port"])
+
+    def ctl_argv(self, where, argv, timeout, via=None):
+        base = ["etcdctl", "--dial-timeout=3s", "--command-timeout=%ds" % timeout]
+        via = via or (self.name if self.running() else None)
+        if via:
+            return [self.rt, "exec", "-i", "-e", "ETCDCTL_ENDPOINTS=" + self.endpoint(where), via] + base + list(argv)
+        if where == "local":
+            raise EtcdError("this node", "container %s is not running" % self.name)
+        return ([self.rt, "run", "--rm", "-i"] + self.helper_nets() + self.mounts(data=False) + self.ctl_env(self.endpoint(where))
+                + [self.st["image"]] + base + list(argv))
+
+    def ctl(self, where, *argv, **kw):
+        """Run etcdctl as root (the client certificate with CN root) against this node or the peer.
+
+        Inside the node's container when it is running, else in a throwaway container on the node's networks.
+        Returns the parsed JSON output (argv gets `-w json`), or the text with text=True.
+        """
+        timeout = kw.get("timeout", 8)
+        text = kw.get("text", False)
+        cmd = self.ctl_argv(where, ([] if text else ["-w", "json"]) + list(argv), timeout, kw.get("via"))
+        label = "this node" if where == "local" else "peer %s" % self.st["peer"]
+        try:
+            p = subprocess.run(cmd, input=kw.get("stdin"), stdin=None if "stdin" in kw else subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout + kw.get("grace", 20))
+        except subprocess.TimeoutExpired:
+            raise EtcdError(label, "no answer within %d s" % (timeout + kw.get("grace", 20)))
+        if p.returncode != 0:
+            if cmd[1] == "exec" and "via" not in kw and where == "peer" and self.container() != "running":
+                self.forget()       # this node's container stopped under us (a removed member exits): ask from outside
+                return self.ctl(where, *argv, **kw)
+            raise EtcdError(label, why(p))
+        out = p.stdout.decode("utf-8", "replace")
+        if text:
+            return out
+        try:
+            return json.loads(out) if out.strip() else {}
+        except ValueError:
+            raise EtcdError(label, "unexpected output: %s" % out.strip()[:200])
+
+    def util(self, *argv, **kw):
+        """Run etcdutl on the data volume in a throwaway container. Returns the CompletedProcess."""
+        cmd = [self.rt, "run", "--rm", "--network", "none"] + self.mounts() + [self.st["image"], "etcdutl"] + list(argv)
+        return subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=kw.get("timeout", 600))
+
+    def dir_has_data(self, d):
+        """Is there an etcd database under this generation directory? (The image has no `ls`; etcdutl can tell.)"""
+        p = self.util("snapshot", "status", "%s/%s/member/snap/db" % (DATA, d), "-w", "json", timeout=60)
+        return p.returncode == 0
+
+    def new_dir(self, gen):
+        """A directory name for generation `gen` that this node has never used."""
+        used = set(self.st.get("dirs") or [])
+        n, d = 1, "gen-%d" % gen
+        while d in used or self.dir_has_data(d):
+            n += 1
+            d = "gen-%d.%d" % (gen, n)
+        return d
+
+    def member(self):
+        return self.st["advertise"]
+
+    def new_token(self, gen):
+        """etcd derives the cluster ID from this token and the member list. The random part makes every cluster this
+        tool creates a different one, also when a node is set up again with the same secret file."""
+        return "etcdduet-%s-g%d-%s" % (self.st["cluster"], gen, secrets.token_hex(4))
+
+    def write_config(self, data_dir, cluster, gen, state="existing", name="etcd.json", token=None):
+        """etcd's configuration file. JSON is valid YAML, which is what etcd reads."""
+        st = self.st
+        tls = {"cert-file": CONF + "/node.crt", "key-file": CONF + "/node.key", "trusted-ca-file": CONF + "/ca.crt",
+               "client-cert-auth": True}
+        c = {"name": self.member(), "data-dir": "%s/%s" % (DATA, data_dir),
+             "listen-client-urls": url("0.0.0.0", CPORT), "listen-peer-urls": url("0.0.0.0", PPORT),
+             "advertise-client-urls": url(st["advertise"], st["client_port"]),
+             "initial-advertise-peer-urls": url(st["advertise"], st["peer_port"]),
+             "initial-cluster": ",".join("%s=%s" % (m, url(m, st["peer_port"])) for m in cluster),
+             "initial-cluster-token": token or "etcdduet-%s-g%d" % (st["cluster"], gen),
+             "initial-cluster-state": state,
+             "client-transport-security": dict(tls),
+             # The peer port takes the node certificate only (by its common name): the certificate handed to
+             # applications is signed by the same CA and must not be able to speak raft. etcd would also compare the
+             # certificate's names with the address a peer connection comes from; that address is not the peer's own
+             # wherever a container runtime forwards the port, so the common name is the check that is used.
+             "peer-transport-security": dict(tls, **{"allowed-cn": [NODE_CN], "skip-client-san-verification": True})}
+        c.update(st.get("etcd_options") or {})
+        write_private(os.path.join(self.mnt, name), json.dumps(c, indent=1, sort_keys=True) + "\n")
+
+    def stop(self, name=None, remove=False):
+        self.run("stop", "-t", "30", name or self.name)
+        if remove:
+            self.run("rm", "-f", name or self.name)
+        self.forget()
+
+    def start(self):
+        """Start the node's container, creating it when it does not exist."""
+        if self.container():
+            p = self.run("start", self.name)
+        else:
+            p = subprocess.run(self.run_cmd(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.forget()
+        if p.returncode != 0:
+            die("could not start the container: %s" % why(p), 1)
+
+    def logs(self, n=5, name=None):
+        p = subprocess.run([self.rt, "logs", "--tail", str(n), name or self.name], stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT)
+        return p.stdout.decode("utf-8", "replace").strip()
+
+
+# ---------------------------------------------------------------- asking etcd
+
+def facts(node, where, timeout=5, via=None):
+    """What `endpoint status` says about a member, reduced to what this tool decides on."""
+    j = node.ctl(where, "endpoint", "status", timeout=timeout, via=via)
+    s = (j[0] if isinstance(j, list) and j else {}).get("Status") or {}
+    h = s.get("header") or {}
+    errors = [str(e) for e in s.get("errors") or []]
+    f = {"cluster_id": "%x" % int(h.get("cluster_id", 0)), "member_id": int(h.get("member_id", 0)),
+         "leader": int(s.get("leader", 0)), "learner": bool(s.get("isLearner")), "revision": int(h.get("revision", 0)),
+         "raft_index": int(s.get("raftIndex", 0)), "applied": int(s.get("raftAppliedIndex", 0)),
+         "term": int(s.get("raftTerm", 0)), "version": s.get("version", "?"), "db": int(s.get("dbSize", 0)),
+         "db_in_use": int(s.get("dbSizeInUse", 0)), "errors": errors}
+    f["is_leader"] = f["leader"] != 0 and f["leader"] == f["member_id"]
+    if f["learner"]:
+        f["role"] = "follow"
+    elif f["is_leader"]:
+        f["role"] = "lead"
+    else:
+        f["role"] = "voter"            # a voting member that is not the leader: only during `switch`
+    return f
+
+
+def try_facts(node, where, timeout=5):
+    try:
+        return facts(node, where, timeout), ""
+    except EtcdError as e:
+        return None, e.msg
+
+
+def both(fn, node, *rest, **kw):
+    """Ask this node and the peer at the same time, so the two answers are close in time."""
+    with concurrent.futures.ThreadPoolExecutor(2) as ex:
+        a = ex.submit(fn, node, "local", *rest, **kw)
+        b = ex.submit(fn, node, "peer", *rest, **kw)
+        return a.result(), b.result()
+
+
+def get_key(node, where, key, timeout=5, via=None):
+    """One key, read from this member's own copy (serializable: a learner answers it too). None if absent."""
+    j = node.ctl(where, "get", "--consistency=s", "--", key, timeout=timeout, via=via)
+    kvs = j.get("kvs") or []
+    return base64.b64decode(kvs[0].get("value", "")).decode("utf-8", "replace") if kvs else None
+
+
+def gen_record(node, where, timeout=5, via=None):
+    v = get_key(node, where, KEY_GEN, timeout, via)
+    try:
+        r = json.loads(v) if v else {}
+    except ValueError:
+        r = {}
+    return r if isinstance(r, dict) else {}
+
+
+def put_gen(node, where, gen, lead, how, extra=None, via=None):
+    rec = {"gen": gen, "lead": lead, "since": now_utc(), "how": how}
+    rec.update(extra or {})
+    node.ctl(where, "put", "--", KEY_GEN, json.dumps(rec, sort_keys=True), via=via)
+    return rec
+
+
+def members(node, where, via=None):
+    j = node.ctl(where, "member", "list", via=via)
+    out = []
+    for m in j.get("members") or []:
+        out.append({"id": int(m.get("ID", 0)), "name": m.get("name", ""), "peer_urls": m.get("peerURLs") or [],
+                    "learner": bool(m.get("isLearner"))})
+    return out
+
+
+def describe(f, rec=None):
+    role = {"lead": "lead (voting member, leader)", "follow": "follow (learner)",
+            "voter": "voter without the leadership"}[f["role"]]
+    gen = ", generation %s" % rec["gen"] if rec and rec.get("gen") else ""
+    return "%s, etcd %s%s, revision %d, raft index %d, db %s" % (role, f["version"], gen, f["revision"], f["raft_index"],
+                                                             size(f["db"]))
+
+
+def size(n):
+    for unit in ("B", "kB", "MB", "GB"):
+        if n < 1000 or unit == "GB":
+            return ("%d %s" if unit == "B" else "%.1f %s") % (n, unit)
+        n /= 1000.0
+
+
+def refresh(node, me, rec):
+    """Remember what the running node just said about itself, for `guard` to read when nothing is running."""
+    st, before = node.st, json.dumps(node.st, sort_keys=True)
+    if me["role"] in ("lead", "follow"):
+        st["role"] = me["role"]
+    st["cluster_id"] = me["cluster_id"]
+    if rec.get("gen") and int(rec["gen"]) > int(st.get("gen", 0)):
+        st["gen"] = int(rec["gen"])
+    if json.dumps(st, sort_keys=True) != before:
+        node.save()
+
+
+# ---------------------------------------------------------------- secret: the bundle both servers share
+
+def openssl(d, *argv):
+    p = subprocess.run(["openssl"] + list(argv), cwd=d, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE)
+    if p.returncode != 0:
+        die("openssl %s failed: %s" % (argv[0], p.stderr.decode("utf-8", "replace").strip()[-400:]), 1)
+
+
+def make_certs(hosts, days, cluster):
+    """A private CA and three certificates, made with the host's openssl (OpenSSL or LibreSSL).
+
+    node:   server and peer certificate of both nodes, valid for every --host
+    root:   client certificate with CN root; etcd takes the CN as the user name, so its holder is root
+    client: client certificate without a CN, for applications; they still log in with a user and password
+    The CA's private key is deleted with the working directory: nothing can be signed later.
+    """
+    if not shutil.which("openssl"):
+        die("openssl is not installed on this machine. `etcdduet secret` needs it to make the certificates.\n"
+            "  Run `secret` on any machine that has openssl and copy the file; the servers do not need openssl.", 1)
+    sans = []
+    for h in list(hosts) + ["localhost", "127.0.0.1", "::1"]:
+        kind = "IP" if re.match(r"^[0-9.]+$", h) or ":" in h else "DNS"
+        if (kind, h) not in sans:
+            sans.append((kind, h))
+    d = tempfile.mkdtemp(prefix="etcdduet-")
+    try:
+        os.chmod(d, 0o700)
+        os.umask(0o077)
+        with open(os.path.join(d, "ca.cnf"), "w") as f:
+            f.write("[req]\ndistinguished_name=dn\n[dn]\n[v3_ca]\nbasicConstraints=critical,CA:TRUE\n"
+                    "keyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n")
+        usage = "basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nsubjectKeyIdentifier=hash\n"
+        ext = {"node": usage + "extendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=%s\n"
+                               % ",".join("%s:%s" % s for s in sans),
+               "root": usage + "extendedKeyUsage=clientAuth\n", "client": usage + "extendedKeyUsage=clientAuth\n"}
+        subj = {"node": "/O=etcdduet/OU=%s/CN=%s" % (cluster, NODE_CN), "root": "/O=etcdduet/OU=%s/CN=root" % cluster,
+                "client": "/O=etcdduet/OU=%s client" % cluster}
+        openssl(d, "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "ca.key")
+        openssl(d, "req", "-new", "-x509", "-key", "ca.key", "-sha256", "-days", str(days), "-config", "ca.cnf",
+                "-extensions", "v3_ca", "-subj", "/O=etcdduet/CN=etcdduet CA %s" % cluster, "-out", "ca.crt")
+        for n in ("node", "root", "client"):
+            with open(os.path.join(d, n + ".ext"), "w") as f:
+                f.write(ext[n])
+            openssl(d, "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", n + ".key")
+            openssl(d, "req", "-new", "-key", n + ".key", "-config", "ca.cnf", "-subj", subj[n], "-out", n + ".csr")
+            openssl(d, "x509", "-req", "-in", n + ".csr", "-CA", "ca.crt", "-CAkey", "ca.key", "-set_serial",
+                    "0x" + secrets.token_hex(16), "-days", str(days), "-sha256", "-extfile", n + ".ext", "-out", n + ".crt")
+        out = {}
+        for n in TLS_FILES:
+            with open(os.path.join(d, n)) as f:
+                out[n] = f.read()
+        return out
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def cmd_secret(args):
+    for h in args.host:
+        if not HOST_RE.match(h):
+            die("--host %r is not a host name or address" % h)
+    if len(set(args.host)) < 2:
+        die("give --host twice: the address of each server as the other one reaches it\n"
+            "  (the certificates are valid for exactly these names; etcd checks them on every connection)")
+    cluster = secrets.token_hex(4)
+    bundle = {"etcdduet": 1, "cluster": cluster, "created": now_utc(), "hosts": args.host, "days": args.days,
+              "root_password": secrets.token_urlsafe(32), "tls": make_certs(args.host, args.days, cluster)}
+    text = json.dumps(bundle, indent=1, sort_keys=True) + "\n"
+    if args.out:
+        if os.path.exists(args.out):
+            die("%s exists; a new secret would cut the pair that uses the old one. Remove it first if you mean it." % args.out, 1)
+        write_private(args.out, text)
+        say("wrote %s (mode 0600): certificates for %s, valid %d days, and the root password" % (args.out, ", ".join(args.host), args.days))
+        say("copy the same file to both servers; nothing in it is printed by any etcdduet command")
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+def read_bundle(path):
+    try:
+        mode = os.stat(path).st_mode & 0o777
+        with open(path) as f:
+            b = json.load(f)
+    except (OSError, ValueError) as e:
+        die("cannot read the secret file %s: %s" % (path, e))
+    if mode & 0o077:
+        die("the secret file %s is readable by others (mode %o); run chmod 600 on it" % (path, mode))
+    if b.get("etcdduet") != 1 or not all(n in (b.get("tls") or {}) for n in TLS_FILES):
+        die("%s is not a file written by `etcdduet secret`" % path)
+    return b
+
+
+def cert_end(path):
+    """notAfter of a certificate file as seconds since the epoch, or None."""
+    try:
+        return ssl.cert_time_to_seconds(ssl._ssl._test_decode_cert(path)["notAfter"])
+    except Exception:           # a private helper of the ssl module; never fail a command over it
+        return None
+
+
+# ---------------------------------------------------------------- up
+
+def setup(args):
+    """First `up` of a node: write the config directory. Returns the Node."""
+    node = Node(args, need_state=False)
+    for opt in ("role", "peer", "advertise", "secret_file"):
+        if not getattr(args, opt):
+            die("the first `up` of a node needs --role, --advertise, --peer and --secret-file")
+    for opt in ("peer", "advertise"):
+        if not HOST_RE.match(getattr(args, opt)):
+            die("--%s %r is not a host name or address" % (opt, getattr(args, opt)))
+    if args.peer == args.advertise:
+        die("--peer and --advertise are the same address")
+    b = read_bundle(args.secret_file)
+    missing = [h for h in (args.advertise, args.peer) if h not in b["hosts"]]
+    if missing:
+        die("the secret file's certificates are valid for %s, not for %s.\n"
+            "  etcd checks the name on every connection. Make the secret with `etcdduet secret --host %s --host %s`."
+            % (", ".join(b["hosts"]), ", ".join(missing), args.advertise, args.peer))
+    opts = {}
+    for kv in args.etcd_option or []:
+        k, sep, v = kv.partition("=")
+        if not sep or not re.match(r"^[a-z0-9-]+$", k):
+            die("--etcd-option wants NAME=VALUE with etcd's configuration file name, e.g. auto-compaction-retention=1h")
+        if k in ("name", "data-dir", "initial-cluster", "initial-cluster-state", "initial-cluster-token", "force-new-cluster") \
+                or k.startswith(("listen-", "advertise-", "initial-advertise-")) or k.endswith("-transport-security"):
+            die("--etcd-option %s: etcdduet sets this one itself" % k)
+        try:
+            opts[k] = json.loads(v)
+        except ValueError:
+            opts[k] = v
+    os.makedirs(node.mnt, exist_ok=True)
+    os.chmod(node.conf, 0o700)
+    os.chmod(node.mnt, 0o700)
+    for n in TLS_FILES:
+        write_private(os.path.join(node.mnt, n), b["tls"][n])
+    write_private(os.path.join(node.conf, "root.pw"), b["root_password"] + "\n")
+    node.st = {"version": 1, "name": node.name, "role": args.role, "advertise": args.advertise, "peer": args.peer,
+               "client_port": args.client_port, "peer_port": args.peer_port, "image": args.image, "data": args.data or "etcdduet-data",
+               "network": args.network or [], "peer_probe": args.peer_probe or "",
+               "publish": args.publish or ["%d:%d" % (args.client_port, CPORT), "%d:%d" % (args.peer_port, PPORT)],
+               "etcd_options": opts, "cluster": b["cluster"], "gen": 0, "dir": "", "dirs": [], "initialised": False,
+               "had_follower": False, "when_peer_unreachable": args.when_peer_unreachable or "refuse"}
+    return node
+
+
+def wait_member(node, seconds, want, via=None):
+    """Wait until the local member answers and has the wanted role. Dies with the container's last words otherwise."""
+    last = [""]
+
+    def ready():
+        try:
+            f = facts(node, "local", timeout=3, via=via)
+            last[0] = "it answers as %s%s" % (f["role"], ", errors: %s" % "; ".join(f["errors"]) if f["errors"] else "")
+            return f if f["role"] == want and not any("no leader" in e for e in f["errors"]) else None
+        except EtcdError as e:
+            last[0] = e.msg
+            if node.container(via or node.name) in ("exited", "dead", ""):
+                die("the container stopped right after it started:\n%s" % node.logs(5, via), 1)
+            return None
+    f, _ = wait_for(ready, seconds, 0.1)
+    if not f:
+        die("etcd in container %s did not become a %s in %d s: %s" % (via or node.name, want, seconds, last[0]), 1)
+    return f
+
+
+def init_lead(node, args):
+    """Create the cluster: one voting member, authentication on, before the node is reachable from anywhere.
+
+    The first start runs in a container without a network, with --initial-cluster-state new. The node's real
+    container starts with `existing`: etcd then refuses to start on an empty directory instead of quietly
+    creating a new, empty cluster under the old name.
+    """
+    st = node.st
+    init = node.name + "-init"
+    d = node.new_dir(1)
+    token = node.new_token(1)
+    node.write_config(d, [node.member()], 1, state="new", name="init.json", token=token)
+    node.run("rm", "-f", init)
+    p = subprocess.run(node.run_cmd("init.json", init, isolated=True), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if p.returncode != 0:
+        die("could not start the container: %s" % why(p), 1)
+    try:
+        wait_member(node, args.start_timeout, "lead", via=init)
+        with open(os.path.join(node.conf, "root.pw"), "rb") as f:
+            pw = f.read()
+        # the password goes to etcdctl on standard input, never on a command line
+        node.ctl("local", "user", "add", "root", "--interactive=false", stdin=pw, via=init, text=True)
+        node.ctl("local", "user", "grant-role", "root", "root", via=init, text=True)
+        put_gen(node, "local", 1, node.member(), "init", via=init)
+        node.ctl("local", "auth", "enable", via=init, text=True)
+        gen_record(node, "local", via=init)        # the certificate with CN root must still be let in
+    except EtcdError as e:
+        logs = node.logs(5, init)
+        node.stop(init, remove=True)
+        die("could not prepare the new cluster: %s\n%s" % (e, logs), 1)
+    node.stop(init, remove=True)
+    try:
+        os.remove(os.path.join(node.mnt, "init.json"))
+    except OSError:
+        pass
+    st.update(gen=1, dir=d, dirs=st["dirs"] + [d], initialised=True, role="lead")
+    node.write_config(d, [node.member()], 1, token=token)
+    node.save()
+
+
+class Nudge:
+    """Give the lead something to commit, at most once a second, while this node's etcd does not answer yet.
+
+    A member that is sent the lead's database (because it is new, or was away for more than the lead's raft log
+    holds) cannot announce itself while the cluster is idle: etcd 3.7.4 refuses the announcement with "too many
+    requests" and retries without a pause, thousands of log lines a second, until the next write commits
+    (docs/scenarios.md, e21). One small write on the lead ends that. ETCDDUET_TEST_NO_NUDGE exists for that
+    scenario only: it shows what happens without the write.
+    """
+
+    def __init__(self, node):
+        self.node, self.at, self.count = node, time.monotonic(), 0
+        self.off = os.environ.get("ETCDDUET_TEST_NO_NUDGE") == "1"
+
+    def __call__(self):
+        if self.off or time.monotonic() - self.at < 1:
+            return
+        self.at = time.monotonic()
+        try:
+            self.node.ctl("peer", "put", "--", KEY_JOIN, "%s %s" % (now_utc(), self.node.member()), timeout=3)
+            self.count += 1
+        except EtcdError:
+            pass
+
+
+def wait_serving(node, wait):
+    """Wait until this node's etcd answers. Returns (facts or None, seconds waited, writes given to the lead)."""
+    nudge = Nudge(node)
+
+    def answers():
+        f = try_facts(node, "local", 3)[0]
+        if not f and node.st.get("role") == "follow":
+            nudge()
+        return f
+    f, el = wait_for(answers, wait, 0.2)
+    return f, el, nudge.count
+
+
+def join_as_learner(node, wait, how):
+    """Add this node to the peer's cluster as a learner and start it on a new, empty directory.
+
+    Runs with the local container stopped. Returns (facts of this node, seconds until it had caught up).
+    """
+    st = node.st
+    peer = facts(node, "peer")
+    if peer["role"] != "lead":
+        die("the peer is not a lead (it answers as %s); there is no cluster to join. See `etcdduet status`." % peer["role"], 1)
+    rec = gen_record(node, "peer")
+    gen = int(rec.get("gen") or 0)
+    if not gen:
+        die("the peer's cluster was not created by etcdduet (key %s is missing)" % KEY_GEN, 1)
+    my_url = url(st["advertise"], st["peer_port"])
+    for m in members(node, "peer"):
+        if m["id"] == peer["member_id"]:
+            continue
+        if not m["learner"]:
+            die("the peer's cluster has a second voting member (%s). Finish or undo that first; see `etcdduet status`."
+                % (m["name"] or m["peer_urls"]), 1)
+        # a learner left over from before: this node under its old identity, or a join that never finished
+        node.ctl("peer", "member", "remove", "%x" % m["id"])
+    node.ctl("peer", "member", "add", node.member(), "--learner", "--peer-urls=" + my_url)
+    target = facts(node, "peer")["raft_index"]
+    d = node.new_dir(gen)
+    node.write_config(d, [st["peer"], node.member()], gen)
+    st.update(gen=gen, dir=d, dirs=st["dirs"] + [d], initialised=True, role="follow", cluster_id=peer["cluster_id"])
+    node.save()
+    t0 = time.monotonic()
+    node.run("rm", "-f", node.name)
+    node.start()
+    last, nudge = [None], Nudge(node)
+
+    def caught_up():
+        try:
+            f = facts(node, "local", timeout=3)
+        except EtcdError:
+            if node.container() in ("exited", "dead", ""):
+                die("the container stopped right after it started:\n%s" % node.logs(5), 1)
+            nudge()
+            return None
+        last[0] = f
+        return f if f["learner"] and f["raft_index"] >= target else None
+    f, el = wait_for(caught_up, wait, 0.1)
+    if not f:
+        say("the learner was started but has not caught up after %g s (%s); it keeps trying. See `etcdduet status`."
+            % (wait, "it is at raft index %d of %d" % (last[0]["raft_index"], target) if last[0] else "it does not answer yet"))
+        return None, time.monotonic() - t0
+    return f, time.monotonic() - t0
+
+
+def cmd_up(args):
+    probe = Node(args, need_state=False)
+    first = not probe.st.get("initialised")
+    node = setup(args) if first else probe
+    st = node.st
+    if not first:
+        if args.when_peer_unreachable:
+            st["when_peer_unreachable"] = args.when_peer_unreachable
+            node.save()
+        given = [o for o in ("role", "peer", "advertise", "secret_file", "data", "network", "publish", "etcd_option", "peer_probe") if getattr(args, o)]
+        if given and not args.dry_run:
+            say("NOTE: this node is already set up; --%s %s ignored. Roles change with switch, promote and rejoin;"
+                % (", --".join(g.replace("_", "-") for g in given), "is" if len(given) == 1 else "are"))
+            say("      to change other settings, edit %s and run `etcdduet down` and `up`." % os.path.join(node.conf, "state.json"))
+    if args.dry_run:
+        if first and st["role"] == "lead":
+            node.write_config("gen-1", [node.member()], 1, state="new", name="init.json", token=node.new_token(1))
+            say(" ".join(shlex.quote(c) for c in node.run_cmd("init.json", node.name + "-init", isolated=True)))
+            say("# then, inside that container: etcdctl user add root, user grant-role root root, put %s, auth enable" % KEY_GEN)
+        elif first:
+            say("# first, on the peer: etcdctl member add %s --learner --peer-urls=%s" % (node.member(), url(st["advertise"], st["peer_port"])))
+        say(" ".join(shlex.quote(c) for c in node.run_cmd()))
+        if first:
+            shutil.rmtree(node.conf, ignore_errors=True)
+        return 0
+    t0 = time.monotonic()
+    if node.running():
+        me, why_me = try_facts(node, "local")
+        say("container %s is already running%s" % (node.name, ": " + describe(me) if me else " but etcd does not answer (%s)" % why_me))
+        return 0 if me else 1
+    if first and st["role"] == "lead":
+        init_lead(node, args)
+        node.run("rm", "-f", node.name)
+        node.start()
+        f = wait_member(node, args.start_timeout, "lead")
+        st["cluster_id"] = f["cluster_id"]
+        node.save()
+        say("node up as lead in %.0f ms (new cluster %s, generation 1, TLS and authentication on)" % ((time.monotonic() - t0) * 1000, f["cluster_id"]))
+        say("root's password is in %s; the certificates for clients are in %s" % (os.path.join(node.conf, "root.pw"), node.mnt))
+        return 0
+    if first:
+        node.save()
+        try:
+            f, el = join_as_learner(node, args.wait, "up")
+        except EtcdError as e:
+            die("could not join the peer's cluster: %s" % e, 1)
+        if not f:
+            return 1
+        say("node up as follow (learner) of %s in %.0f ms; caught up to raft index %d, revision %d, %.0f ms after its container started"
+            % (st["peer"], (time.monotonic() - t0) * 1000, f["raft_index"], f["revision"], el * 1000))
+        return 0
+    # a node that was set up before: `guard` decides whether it may start
+    ok, reason = guard(node, args.wait_peer)
+    say("guard: " + reason)
+    if not ok:
+        return 1
+    node.start()
+    if st["role"] == "lead":
+        f = wait_member(node, args.start_timeout, "lead")
+        say("node up as lead in %.0f ms (%s)" % ((time.monotonic() - t0) * 1000, describe(f)))
+        return 0
+    f, el, _ = wait_serving(node, args.wait)
+    if f and f["role"] == "lead":
+        # Recorded as a follow, but its data directory is a lead's: its role was changed without etcdduet (or the
+        # state file is from another time). It was let in under the rule for a follow; apply the rule for a lead.
+        st.update(role="lead", had_follower=True)
+        node.save()
+        ok, reason = guard(node, args.wait_peer)
+        if not ok:
+            node.stop()
+            say("this node was recorded as a follow, but it started as a lead. Stopped it again. " + reason)
+            return 1
+        say("NOTE: this node was recorded as a follow, but it is a lead; the record is corrected")
+    if f:
+        say("node up as %s in %.0f ms (%s)" % (f["role"] if f["role"] != "voter" else "voting member", (time.monotonic() - t0) * 1000, describe(f)))
+        return 0
+    say("the container is started, but etcd does not answer after %g s. A learner that starts while its lead is\n"
+        "unreachable serves nothing until it hears from the lead. If the lead is gone for good: `etcdduet promote`." % args.wait)
+    return 1
+
+
+def cmd_settle(args):
+    """For a node whose container was started by something other than `etcdduet up` (the systemd unit, the runtime)."""
+    node = Node(args)
+    if not node.running():
+        die("container %s is not running" % node.name, 1)
+    f, el, n = wait_serving(node, args.wait)
+    if not f:
+        say("etcd does not answer after %g s. A learner that starts while its lead is unreachable serves nothing\n"
+            "until it hears from the lead. See `etcdduet status`." % args.wait)
+        return 1
+    say("this node answers as %s after %.0f ms%s" % (f["role"] if f["role"] != "voter" else "voting member", el * 1000,
+        " (%d write%s given to the lead to commit meanwhile)" % (n, "" if n == 1 else "s") if n else ""))
+    return 0
+
+
+def cmd_down(args):
+    node = Node(args)
+    # stop first: `rm -f` alone kills at once on Docker, and etcd would not get to close its files
+    node.stop(remove=True)
+    say("removed container %s; the data (%s) and the config directory (%s) are kept" % (node.name, node.st["data"], node.conf))
+    return 0
+
+
+# ---------------------------------------------------------------- guard
+
+def peer_port_probe(node, timeout=3):
+    """Ask the peer's *peer* port which cluster it belongs to. Returns the cluster ID (hex) or None.
+
+    A learner that was started while its lead is down serves no client at all, so its client port cannot say
+    anything. Its peer port answers from the first moment, and etcd puts the cluster ID in a header there. This
+    is the one request the tool makes from the host itself instead of through etcdctl: `--peer-probe` names the
+    address when the host reaches the peer's peer port at another address than the node does.
+    """
+    st = node.st
+    host, _, port = (st.get("peer_probe") or "").rpartition(":")
+    if not host:
+        host, port = st["peer"], st["peer_port"]
+    try:
+        ctx = ssl.create_default_context(cafile=os.path.join(node.mnt, "ca.crt"))
+        ctx.load_cert_chain(os.path.join(node.mnt, "node.crt"), os.path.join(node.mnt, "node.key"))
+        c = http.client.HTTPSConnection(host.strip("[]"), int(port), context=ctx, timeout=timeout)
+        c.request("GET", "/members")
+        r = c.getresponse()
+        r.read()
+        cid = r.getheader("X-Etcd-Cluster-ID")
+        c.close()
+        return cid.lstrip("0") if r.status == 200 and cid else None
+    except (OSError, http.client.HTTPException, ValueError):
+        return None
+
+
+def guard(node, wait_peer=0):
+    """May this node's etcd start? Returns (yes or no, the reason).
+
+    The danger it is for: with one voting member, an old lead that comes back alone has its quorum of one and
+    accepts writes, even though the other node was promoted in the meantime. Three members protect themselves
+    against this; two cannot. So before a start the peer is asked which generation it leads.
+    """
+    st = node.st
+    if not st.get("initialised"):
+        return False, "this node was never set up; run `etcdduet up` with --role"
+
+    def ask():
+        try:
+            return facts(node, "peer", timeout=3), gen_record(node, "peer", timeout=3)
+        except EtcdError as e:
+            return None, e.msg
+    peer, rec = ask()
+    cid = None if peer else peer_port_probe(node)
+    t0 = time.monotonic()
+    while peer is None and not cid and time.monotonic() - t0 < wait_peer:
+        time.sleep(2)
+        peer, rec = ask()
+        cid = None if peer else peer_port_probe(node)
+    if peer is None:
+        if cid and cid == st.get("cluster_id"):
+            return True, ("the peer's etcd serves no client yet (%s), but its peer port answers and it is in this node's "
+                          "cluster %s: it was not promoted. This node may start as %s" % (rec, cid, st["role"]))
+        if cid:
+            return False, ("the peer's etcd serves no client yet (%s), and its peer port says it belongs to another cluster "
+                           "(%s; this node: %s). Not starting. See `etcdduet status` on the peer" % (rec, cid, st.get("cluster_id")))
+        if st["role"] == "follow":
+            return True, "the peer is unreachable (%s). This node is a learner: alone it accepts no write, so it may start" % rec
+        if not st.get("had_follower"):
+            return True, "the peer is unreachable (%s); no follow has joined this lead yet, so it may start" % rec
+        if st.get("when_peer_unreachable") == "start":
+            return True, ("the peer is unreachable (%s). Starting anyway (--when-peer-unreachable start): if the peer "
+                          "was promoted while this node was away, there are two clusters now" % rec)
+        return False, ("the peer is unreachable (%s), so nobody can say whether it was promoted while this node was away. "
+                       "Not starting. If you know the peer was not promoted: `etcdduet up --when-peer-unreachable start`" % rec)
+    pgen = int(rec.get("gen") or 0)
+    if peer["role"] == "lead" and rec.get("lead") != node.member() and (pgen > int(st.get("gen", 0)) or peer["cluster_id"] != st.get("cluster_id")):
+        return False, ("the peer leads generation %d (cluster %s) since %s; this node holds generation %d (cluster %s). "
+                       "Starting it would bring back an old cluster next to the new one. Run `etcdduet rejoin` here"
+                       % (pgen, peer["cluster_id"], rec.get("since", "?"), st.get("gen", 0), st.get("cluster_id", "?")))
+    if peer["role"] == "lead" and st["role"] == "lead":
+        return False, ("the peer is a lead too (generation %d, cluster %s). Run `etcdduet rejoin` on the node whose "
+                       "data you give up" % (pgen, peer["cluster_id"]))
+    return True, "the peer answers as %s of generation %d; this node may start as %s" % (peer["role"], pgen, st["role"])
+
+
+def cmd_guard(args):
+    node = Node(args)
+    if args.when_peer_unreachable:
+        node.st["when_peer_unreachable"] = args.when_peer_unreachable
+    ok, reason = guard(node, args.wait_peer)
+    say(("OK: " if ok else "REFUSED: ") + reason)
+    return 0 if ok else 1
+
+
+# ---------------------------------------------------------------- status
+
+def canary(node, lead_where, follow_where, timeout):
+    """Write a marker on the lead and read the follow's own copy until it shows. Returns (ms or None, ms one read costs)."""
+    token = "%s %s" % (now_utc(), uuid.uuid4().hex)
+    t0 = time.monotonic()
+    get_key(node, follow_where, KEY_MARK)
+    one = (time.monotonic() - t0) * 1000
+    node.ctl(lead_where, "put", "--", KEY_MARK, token)
+    t0 = time.monotonic()
+    ok, el = wait_for(lambda: get_key(node, follow_where, KEY_MARK) == token, timeout, 0.02)
+    return (el * 1000 if ok else None), one
+
+
+def cmd_status(args):
+    node = Node(args)
+    st = node.st
+    ok = True
+    lines = []
+    out = {"this": None, "peer": None, "behind": None, "canary_ms": None, "generation": None}
+
+    def row(text_label, value, good=True):
+        nonlocal ok
+        ok = ok and good
+        lines.append("%-34s %s%s" % (text_label, value, "" if good else "   <--"))
+
+    if node.running():
+        (me, why_me), (peer, why_peer) = both(try_facts, node)
+    else:
+        me, why_me = None, "container %s is %s" % (node.name, node.container() or "missing")
+        peer, why_peer = try_facts(node, "peer")
+    rec_me = rec_peer = {}
+    try:
+        if me:
+            rec_me = gen_record(node, "local")
+        if peer:
+            rec_peer = gen_record(node, "peer")
+    except EtcdError:
+        pass
+    out["this"], out["peer"] = me, peer
+    row("this node", describe(me, rec_me) if me else "DOWN (%s)" % why_me, bool(me))
+    row("peer", describe(peer, rec_peer) if peer else "UNREACHABLE (%s)" % why_peer, bool(peer))
+    if me:
+        refresh(node, me, rec_me)
+        out["generation"] = rec_me.get("gen")
+    lead_w = follow_w = None
+    if me and peer:
+        if me["cluster_id"] != peer["cluster_id"]:
+            row("clusters", "TWO CLUSTERS: this node is in %s, the peer in %s. Nothing is replicated. Choose the node "
+                            "whose data you give up and run `etcdduet rejoin` there" % (me["cluster_id"], peer["cluster_id"]), False)
+        elif me["role"] == "voter" or peer["role"] == "voter":
+            row("members", "TWO VOTING MEMBERS: a `switch` stopped half way. Either node failing now stops all writes. "
+                           "Run `etcdduet switch` on the node that is to lead", False)
+        elif me["role"] == "lead" and peer["role"] == "follow":
+            lead_w, follow_w = "local", "peer"
+        elif me["role"] == "follow" and peer["role"] == "lead":
+            lead_w, follow_w = "peer", "local"
+    for f in (me, peer):
+        if f and f["errors"]:
+            row("etcd reports", "; ".join(f["errors"]), False)
+    if lead_w:
+        lead, follow = (me, peer) if lead_w == "local" else (peer, me)
+        if not st.get("had_follower"):
+            st["had_follower"] = True
+            node.save()
+        out["behind"] = max(0, lead["raft_index"] - follow["raft_index"])
+        row("the follow is behind by", "%d raft entries (lead at %d)" % (out["behind"], lead["raft_index"]))
+        try:
+            ms, one = canary(node, lead_w, follow_w, args.timeout)
+            out["canary_ms"] = round(ms, 1) if ms is not None else None
+            text_label = "a write here reaches the follow" if lead_w == "local" else "this node has the lead's writes"
+            row(text_label, "yes, readable there %.0f ms after the write returned (one read costs %.0f ms)" % (ms, one)
+                if ms is not None else "not within %g s" % args.timeout, ms is not None)
+        except EtcdError as e:
+            row("canary", "failed (%s)" % e.msg, False)
+    elif me and not peer and me["role"] == "lead":
+        try:
+            n = len(members(node, "local"))
+            row("members", "%d in the cluster's list: %s" % (n, "the follow is not reachable" if n > 1 else
+                "there is no follow. Run `etcdduet rejoin --yes` on the other server (`up --role follow` if it was never set up)"), False)
+        except EtcdError as e:
+            row("members", "cannot list (%s)" % e.msg, False)
+    elif me and not peer and me["role"] == "follow":
+        row("the lead", "is not reachable from here. This node answers serializable reads from its own copy, which is "
+                        "as old as its last contact; it accepts no write. If the lead is gone: `etcdduet promote`", False)
+    end = cert_end(os.path.join(node.mnt, "node.crt"))
+    if end:
+        days = int((end - time.time()) / 86400)
+        row("certificates", "valid until %s (%d days)" % (time.strftime("%Y-%m-%d", time.gmtime(end)), days), days > 30)
+    old = [d for d in st.get("dirs") or [] if d != st.get("dir")]
+    if old:
+        lines.append("%-34s %s" % ("old data directories kept", "%s in %s (not used any more; remove them when you are sure)" % (", ".join(old), st["data"])))
+    out["healthy"] = ok
+    if args.json:
+        say(json.dumps(out))
+        return 0 if ok else 1
+    for line in lines:
+        say(line)
+    say("HEALTHY" if ok else "DEGRADED")
+    return 0 if ok else 1
+
+
+# ---------------------------------------------------------------- verify
+
+def argv_safe(k):
+    """Can this key travel as a command line argument? (No NUL byte, valid UTF-8.)"""
+    if b"\0" in k:
+        return False
+    try:
+        k.decode("utf-8")
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
+def prefix_end(p):
+    b = bytearray(p)
+    while b:
+        if b[-1] < 0xff:
+            b[-1] += 1
+            return bytes(b)
+        b.pop()
+    return None
+
+
+def pages(node, where, prefix, rev, keys_only, page):
+    """Yield lists of (key, record) in key order, read from that member's own copy at one revision.
+
+    A learner refuses the hash RPC (HashKV), so the keys themselves are read: serializable, at --rev, a page at
+    a time. The next page starts at a key of this page, passed on etcdctl's command line; a key that cannot be
+    an argument (NUL byte, not UTF-8) is never used as a start, the page grows instead.
+    """
+    end = prefix_end(prefix) if prefix else None
+    start, done, limit = prefix, None, page
+    while True:
+        argv = ["get", "--consistency=s", "--limit=%d" % limit]
+        if rev:
+            argv.append("--rev=%d" % rev)
+        if keys_only:
+            argv.append("--keys-only")
+        if end is None:
+            argv += ["--from-key", "--", start.decode("utf-8")]
+        else:
+            argv += ["--", start.decode("utf-8"), end.decode("utf-8")]
+        j = node.ctl(where, *argv, timeout=120)
+        kvs = j.get("kvs") or []
+        out, last_safe = [], None
+        for kv in kvs:
+            k = base64.b64decode(kv.get("key", ""))
+            if argv_safe(k):
+                last_safe = k
+            if done is not None and k <= done:
+                continue
+            out.append((k, (kv.get("value", ""), int(kv.get("mod_revision", 0)), int(kv.get("create_revision", 0)),
+                            int(kv.get("version", 0)), int(kv.get("lease", 0)))))
+        more = bool(j.get("more"))
+        if more and (last_safe is None or (done is not None and last_safe <= done)):
+            limit *= 2          # no key on this page can start the next one: read a longer page from the same start
+            continue
+        if out:
+            done = out[-1][0]
+            yield out
+        if not more:
+            return
+        if last_safe != done:
+            done_from = last_safe       # keys after last_safe come again on the next page and are skipped by `done`
+        else:
+            done_from = done
+        start, limit = done_from, page
+
+
+def stream(node, where, prefix, rev, keys_only, page):
+    """The same pages, fetched by a thread one page ahead, so both nodes are read at the same time."""
+    q = queue.Queue(maxsize=2)
+
+    def work():
+        try:
+            for pg in pages(node, where, prefix, rev, keys_only, page):
+                q.put(pg)
+            q.put(None)
+        except BaseException as e:      # handed to the reader
+            q.put(e)
+    threading.Thread(target=work, daemon=True).start()
+    while True:
+        pg = q.get()
+        if pg is None:
+            return
+        if isinstance(pg, BaseException):
+            raise pg
+        for item in pg:
+            yield item
+
+
+def show_key(k):
+    return k.decode("utf-8", "backslashreplace")
+
+
+def compare(node, prefix, rev, keys_only, page, same_cluster, limit):
+    sa = stream(node, "local", prefix, rev, keys_only, page)
+    sb = stream(node, "peer", prefix, rev, keys_only, page)
+    r = {"keys": 0, "only_here": 0, "only_peer": 0, "differ": 0, "examples": []}
+
+    def note(kind, k, detail=""):
+        r[kind] += 1
+        if len(r["examples"]) < limit:
+            r["examples"].append("%s: %s%s" % (kind.replace("_", " "), show_key(k), detail))
+    a, b = next(sa, None), next(sb, None)
+    while a is not None or b is not None:
+        if b is None or (a is not None and a[0] < b[0]):
+            note("only_here", a[0])
+            a = next(sa, None)
+        elif a is None or b[0] < a[0]:
+            note("only_peer", b[0])
+            b = next(sb, None)
+        else:
+            r["keys"] += 1
+            ra, rb = (a[1], b[1]) if same_cluster else (a[1][:1], b[1][:1])
+            if ra != rb:
+                what = [n for n, x, y in zip(("value", "mod_revision", "create_revision", "version", "lease"), ra, rb) if x != y]
+                note("differ", a[0], " (%s)" % ", ".join(what))
+            a, b = next(sa, None), next(sb, None)
+    return r
+
+
+def verify_hash(node, me, peer, rev):
+    """Compare etcd's own history hash. The lead answers HashKV; the learner refuses it, so the learner's whole
+    database is fetched as a snapshot (which a learner does serve) and hashed with etcdutl."""
+    lead_w, follow_w = ("local", "peer") if me["role"] == "lead" else ("peer", "local")
+    f = "%s/etcdduet-verify.db" % DATA
+    t0 = time.monotonic()
+    node.ctl(follow_w, "snapshot", "save", f, timeout=600, text=True)
+    t_snap = time.monotonic() - t0
+    j = node.ctl(lead_w, "endpoint", "hashkv", "--rev=%d" % rev, timeout=120)
+    h = (j[0] if isinstance(j, list) and j else {}).get("HashKV") or {}
+    p = node.run("exec", node.name, "etcdutl", "hashkv", f, "--rev=%d" % rev, "-w", "json")
+    if p.returncode != 0:
+        raise EtcdError("etcdutl hashkv", why(p))
+    u = json.loads(p.stdout.decode())
+    u = u[0] if isinstance(u, list) else u
+    return {"lead": {"hash": h.get("hash"), "compact_revision": h.get("compact_revision", 0), "hash_revision": h.get("hash_revision")},
+            "follow": {"hash": u.get("hash"), "compact_revision": u.get("compactRevision", u.get("compact_revision", 0)),
+                       "hash_revision": u.get("hashRevision", u.get("hash_revision"))},
+            "snapshot_s": round(t_snap, 2), "file": f}
+
+
+def cmd_verify(args):
+    node = Node(args)
+    if not node.running():
+        die("container %s is not running; `verify` reads this node and the peer" % node.name, 1)
+    prefix = (args.prefix or "").encode("utf-8")
+    deadline = time.monotonic() + args.wait
+    while True:
+        try:
+            me, peer = both(facts, node)
+        except EtcdError as e:
+            die("cannot compare: %s" % e, 2)
+        same = me["cluster_id"] == peer["cluster_id"]
+        rev = min(me["revision"], peer["revision"]) if same else 0
+        t0 = time.monotonic()
+        try:
+            if args.hash:
+                if not same or "lead" not in (me["role"], peer["role"]):
+                    die("--hash compares the lead with its own follow; these two are not such a pair. See `etcdduet status`.", 1)
+                h = verify_hash(node, me, peer, rev)
+                el = time.monotonic() - t0
+                equal = h["lead"]["hash"] == h["follow"]["hash"] and h["lead"]["compact_revision"] == h["follow"]["compact_revision"]
+                if args.json:
+                    say(json.dumps(dict(h, identical=equal, revision=rev, seconds=round(el, 2))))
+                elif equal:
+                    c = h["lead"]["compact_revision"]
+                    say("IDENTICAL: history hash %s at revision %d, %s, on both nodes (%.1f s, of which %.1f s to fetch the follow's database)"
+                        % (h["lead"]["hash"], rev, "compacted at %s" % c if int(c or 0) > 0 else "nothing compacted yet", el, h["snapshot_s"]))
+                elif h["lead"]["compact_revision"] != h["follow"]["compact_revision"] and int(h["follow"]["compact_revision"] or 0) == rev:
+                    say("CANNOT TELL: revision %d is the revision the lead compacted at. For exactly that revision etcd answers with "
+                        "the hash it took while compacting (from %s), which a snapshot cannot reproduce (it starts at %s). "
+                        "After the next write the hashes are comparable: run `etcdduet status` on the lead (it writes a marker) and "
+                        "`verify --hash` again, or `etcdduet verify` without --hash."
+                        % (rev, h["lead"]["compact_revision"], h["follow"]["compact_revision"]))
+                elif h["lead"]["compact_revision"] != h["follow"]["compact_revision"]:
+                    say("CANNOT TELL: the two nodes have compacted to different revisions (lead %s, follow %s); the history hash "
+                        "covers different ranges. Run `etcdduet verify` without --hash." % (h["lead"]["compact_revision"], h["follow"]["compact_revision"]))
+                else:
+                    say("DIFFERENT: history hash at revision %d is %s on the lead and %s on the follow" % (rev, h["lead"]["hash"], h["follow"]["hash"]))
+                return 0 if equal else 1
+            r = compare(node, prefix, rev, args.keys_only, args.page, same, args.limit)
+        except EtcdError as e:
+            if "compacted" in e.msg and time.monotonic() < deadline:
+                continue        # the revision was compacted away while it was read: take a newer one
+            die("cannot compare: %s" % e, 2)
+        el = time.monotonic() - t0
+        bad = r["only_here"] + r["only_peer"] + r["differ"]
+        if bad == 0 or time.monotonic() >= deadline:
+            break
+        time.sleep(0.5)
+    r.update(identical=bad == 0 and same, same_cluster=same, revision=rev, seconds=round(el, 2))
+    if args.json:
+        say(json.dumps(r))
+        return 0 if r["identical"] else 1
+    what = "keys and their revisions" if args.keys_only else "keys, values, revisions and leases"
+    scope = "%d keys%s" % (r["keys"] + r["only_here"] + r["only_peer"], " under %r" % args.prefix if args.prefix else "")
+    if not same:
+        say("TWO CLUSTERS: this node is in %s, the peer in %s; revisions cannot be compared, only keys and values" % (me["cluster_id"], peer["cluster_id"]))
+        say("%s: %d keys on both with the same value, %d with different values, %d only here, %d only on the peer (%.1f s)"
+            % ("DIFFERENT" if bad else "SAME CONTENT, DIFFERENT CLUSTERS", r["keys"] - r["differ"], r["differ"], r["only_here"], r["only_peer"], el))
+    elif bad == 0:
+        say("IDENTICAL: %s at revision %d (%s, %.1f s)" % (scope, rev, what, el))
+    else:
+        say("DIFFERENT at revision %d: %d differ, %d only here, %d only on the peer, of %s (%.1f s)" % (rev, r["differ"], r["only_here"], r["only_peer"], scope, el))
+    for e in r["examples"]:
+        say("  " + e)
+    if bad > len(r["examples"]):
+        say("  ... and %d more (--limit)" % (bad - len(r["examples"])))
+    return 0 if r["identical"] else 1
+
+
+# ---------------------------------------------------------------- switch
+
+def cmd_switch(args):
+    """Make the node this runs on the lead, without losing a write.
+
+    It is always run on the node that takes over. That node records its own new role in its own state file, which
+    `guard` reads at the next start; no command on the other server could write it there. (A node that is a lead
+    while its state file says "follow" would be let through by `guard` with the peer unreachable.)
+    """
+    node = Node(args)
+    st = node.st
+    if not node.running():
+        die("container %s is not running; `switch` needs both nodes. If the lead is gone: `etcdduet promote`." % node.name, 1)
+    try:
+        me, peer = both(facts, node)
+    except EtcdError as e:
+        die("switch needs both nodes: %s\n  If the lead is gone for good, run `etcdduet promote` on the follow." % e, 1)
+    if me["cluster_id"] != peer["cluster_id"]:
+        die("the two nodes are in different clusters; see `etcdduet status`", 1)
+    if me["role"] == "lead" and peer["learner"]:
+        die("this node is the lead already. `switch` makes the node it runs on the lead: run it on %s." % st["peer"], 1)
+    if not (me["is_leader"] or peer["is_leader"]):
+        die("there is no lead to switch away from (this node: %s, peer: %s); see `etcdduet status`" % (me["role"], peer["role"]), 1)
+    leader_w = "local" if me["is_leader"] else "peer"
+    rec = gen_record(node, leader_w)
+    # a switch to this node that stopped half way has already written its generation
+    gen = int(rec.get("gen") or st.get("gen") or 1) + (0 if rec.get("lead") == node.member() and rec.get("how") == "switch" else 1)
+    t0 = time.monotonic()
+
+    def patiently(what, *argv):
+        """etcd refuses a membership change while the learner is behind, and for the first seconds after a member
+        connected ("unhealthy cluster"). Both pass by themselves."""
+        last = [""]
+
+        def once():
+            try:
+                node.ctl(what, *argv)
+                return True
+            except EtcdError as e:
+                last[0] = e.msg
+                if "in sync" in e.msg or "unhealthy cluster" in e.msg:
+                    return False
+                raise
+        ok, _ = wait_for(once, args.timeout, 0.2)
+        if not ok:
+            raise EtcdError(what, "%s (still so after %g s)" % (last[0], args.timeout))
+    try:
+        node.ctl(leader_w, "put", "--", KEY_SWITCH, json.dumps({"to": node.member(), "gen": gen, "since": now_utc()}))
+        if me["learner"]:
+            patiently("peer", "member", "promote", "%x" % me["member_id"])
+        t2 = time.monotonic()
+        if not me["is_leader"]:
+            node.ctl("peer", "move-leader", "%x" % me["member_id"], text=True)
+            ok, _ = wait_for(lambda: facts(node, "local")["is_leader"], args.timeout, 0.05)
+            if not ok:
+                die("the leadership did not move within %g s. Both nodes are voting members now; run `etcdduet switch` here again." % args.timeout, 1)
+        t3 = time.monotonic()
+        put_gen(node, "local", gen, node.member(), "switch")
+        # From the next line on this node can be the only voting member. Its state file says "lead" before that is
+        # true, never after: a lead that believes it is a follow is the one mistake `guard` cannot catch.
+        st.update(role="lead", gen=gen, had_follower=True)
+        node.save()
+        patiently("local", "member", "remove", "%x" % peer["member_id"])
+        t4 = time.monotonic()
+        node.ctl("local", "del", "--", KEY_SWITCH)
+    except EtcdError as e:
+        die("switch stopped: %s\n  See `etcdduet status`; running `etcdduet switch` here again carries on from where it stopped." % e, 1)
+    say("switched in %.0f ms: this node (%s) leads generation %d now (in sync and promoted after %.0f ms, leadership moved after %.0f ms; "
+        "two voting members for %.0f ms)" % ((t4 - t0) * 1000, node.member(), gen, (t2 - t0) * 1000, (t3 - t0) * 1000, (t4 - t2) * 1000))
+    say("The old lead was removed from the cluster and its etcd stops by itself. Run `etcdduet rejoin --yes` on %s\n"
+        "to bring it back as the follow. Until then this node has no copy elsewhere." % st["peer"])
+    return 0
+
+
+# ---------------------------------------------------------------- promote
+
+def cmd_promote(args):
+    node = Node(args)
+    st = node.st
+    me, why_me = (try_facts(node, "local") if node.running() else (None, "container %s is not running" % node.name))
+    if me and me["role"] == "lead":
+        say("this node is already a lead; nothing to do")
+        return 0
+    if me and me["role"] == "voter":
+        die("this node is a voting member without the leadership: a `switch` stopped half way. `promote` is for a follow\n"
+            "  whose lead is gone. If the other node is gone for good, see docs/design.md, \"a switch that stopped half way\".", 1)
+    peer, why_peer = try_facts(node, "peer", timeout=3)
+    if peer and peer["role"] == "lead" and not args.force:
+        die("the lead is reachable. `etcdduet switch` changes roles without losing a write.\n"
+            "  (--force promotes anyway and leaves two clusters.)", 1)
+    if st.get("role") != "follow" and not me:
+        die("this node was last a %s, not a follow; there is nothing to promote" % st.get("role"), 1)
+    if me:
+        say("this node: %s" % describe(me, gen_record(node, "local")))
+        mark = get_key(node, "local", KEY_MARK)
+        if mark:
+            say("the lead's last `etcdduet status` marker that arrived here was written at %s" % mark.split()[0])
+    else:
+        say("this node: etcd does not answer (%s). A learner that was restarted without its lead serves nothing;" % why_me)
+        say("its database file %s/%s/member/snap/db is used as it is on disk." % (st["data"], st["dir"]))
+    say("the lead: %s" % ("reachable, %s" % describe(peer) if peer else "unreachable (%s)" % why_peer))
+    say("A learner receives the lead's writes after they are acknowledged to the client. Writes the lead accepted")
+    say("after the last one that arrived here are not on this node, and this node cannot know how many there are.")
+    say("They are lost to the pair when this node takes over. Promoting creates a new cluster from this node's copy:")
+    say("a new cluster ID, every watch has to be opened again, and the revision moves forward by %d." % args.bump_revision)
+    if not args.accept_data_loss:
+        say("Nothing changed. Run again with --accept-data-loss to promote this node.")
+        return 1
+    t0 = time.monotonic()
+    gen = int(st.get("gen", 0)) + 1
+    snap = "%s/promote-g%d.db" % (DATA, gen)
+    how, src, skip = "snapshot", snap, []
+    if me:
+        try:
+            node.ctl("local", "snapshot", "save", snap, timeout=600, text=True)
+        except EtcdError as e:
+            say("could not take a snapshot from the running learner (%s); using its database file instead" % e.msg)
+            me = None
+    node.stop()
+    if not me:
+        how, src, skip = "database file", "%s/%s/member/snap/db" % (DATA, st["dir"]), ["--skip-hash-check"]
+    p = node.util("snapshot", "status", src, "-w", "json")
+    if p.returncode != 0:
+        die("cannot read %s: %s\n  This node was not changed; its container is stopped." % (src, why(p)), 1)
+    info = json.loads(p.stdout.decode())
+    d = node.new_dir(gen)
+    token = node.new_token(gen)
+    bump = ["--bump-revision", str(args.bump_revision), "--mark-compacted"] if args.bump_revision else []
+    p = node.util("snapshot", "restore", src, "--data-dir", "%s/%s" % (DATA, d), "--name", node.member(),
+                  "--initial-cluster", "%s=%s" % (node.member(), url(st["advertise"], st["peer_port"])),
+                  "--initial-advertise-peer-urls", url(st["advertise"], st["peer_port"]),
+                  "--initial-cluster-token", token, *(skip + bump))
+    if p.returncode != 0:
+        die("etcdutl snapshot restore failed: %s\n  This node was not changed; its container is stopped. `etcdduet up` starts it as it was." % why(p), 1)
+    old = st["dir"]
+    st.update(gen=gen, dir=d, dirs=st["dirs"] + [d], role="lead", had_follower=True)
+    node.write_config(d, [node.member()], gen, token=token)
+    node.save()
+    node.start()
+    f = wait_member(node, args.start_timeout, "lead")
+    put_gen(node, "local", gen, node.member(), "promote", {"from_revision": info.get("revision"), "bumped": args.bump_revision})
+    st["cluster_id"] = f["cluster_id"]
+    node.save()
+    say("PROMOTED in %.0f ms: this node leads generation %d, a new cluster %s, built from its %s"
+        % ((time.monotonic() - t0) * 1000, gen, f["cluster_id"], how))
+    say("%d keys as of revision %d; the revision is now %d. The copy this node had as a learner is kept in %s."
+        % (info.get("totalKey", 0), info.get("revision", 0), facts(node, "local")["revision"], old))
+    say("The old lead still believes it leads. If it comes back alone it will accept writes as a second cluster:")
+    say("`etcdduet up` and the unit's `etcdduet guard` refuse to start it while they can reach this node, a bare")
+    say("`%s start` does not ask. When it is back, run `etcdduet rejoin` there." % node.rt)
+    return 0
+
+
+# ---------------------------------------------------------------- rejoin
+
+def cmd_rejoin(args):
+    node = Node(args)
+    st = node.st
+    peer, why_peer = try_facts(node, "peer")
+    if not peer:
+        die("the peer is unreachable (%s); there is nothing to rejoin" % why_peer, 1)
+    if peer["role"] != "lead":
+        die("the peer is not a lead (it answers as %s). See `etcdduet status`" % peer["role"], 1)
+    rec = gen_record(node, "peer")
+    me = try_facts(node, "local")[0] if node.running() else None
+    if me and me["role"] == "follow" and me["cluster_id"] == peer["cluster_id"] and not args.fresh:
+        say("this node already follows the peer; nothing to do (--fresh throws its copy away and fetches a new one)")
+        return 0
+    say("the peer: %s" % describe(peer, rec))
+    say("this node: %s" % (describe(me, gen_record(node, "local")) if me else "not running; it was last a %s of generation %s" % (st.get("role"), st.get("gen"))))
+    if me and me["role"] == "lead":
+        say("Both nodes are leads of different clusters. Whatever was written only here stays in this node's old")
+        say("directory and is not part of the pair any more. `etcdduet verify` lists the differences while both run.")
+    say("Rejoining starts this node as an empty learner of the peer. Its current directory %s is kept in %s." % (st.get("dir"), st["data"]))
+    if not args.yes:
+        say("Nothing changed. Run again with --yes.")
+        return 1
+    t0 = time.monotonic()
+    node.stop()
+    old = st.get("dir")
+    try:
+        f, el = join_as_learner(node, args.wait, "rejoin")
+    except EtcdError as e:
+        die("could not join the peer's cluster: %s\n  This node's container is stopped; its old directory is untouched." % e, 1)
+    if not f:
+        return 1
+    say("REJOINED in %.0f ms: this node follows %s (generation %d); caught up to revision %d %.0f ms after its container started"
+        % ((time.monotonic() - t0) * 1000, st["peer"], st["gen"], f["revision"], el * 1000))
+    say("the old directory %s is kept in %s; `etcdduet salvage --dir %s` lists what only it holds" % (old, st["data"], old))
+    return 0
+
+
+# ---------------------------------------------------------------- salvage
+
+def cmd_salvage(args):
+    """Start an old data directory as a scratch member without a network and list what was written to it after
+    the revision the current cluster was built from."""
+    node = Node(args)
+    st = node.st
+    d = args.dir or ([x for x in st["dirs"] if x != st["dir"]] or [None])[-1]
+    if not d or d not in st["dirs"] or d == st["dir"]:
+        die("--dir must be one of this node's old directories: %s" % (", ".join(x for x in st["dirs"] if x != st["dir"]) or "there is none"), 1)
+    since = args.since
+    if since is None:
+        try:
+            rec = gen_record(node, "local" if node.running() else "peer")
+        except EtcdError as e:
+            die("cannot read the revision the current cluster was built from (%s); give --since REVISION" % e, 1)
+        since = rec.get("from_revision")
+        if since is None:
+            die("the current cluster was not made by `promote`, so there is no fork revision; give --since REVISION", 1)
+    name = node.name + "-salvage"
+    cfg = json.load(open(os.path.join(node.mnt, "etcd.json")))
+    cfg.update({"data-dir": "%s/%s" % (DATA, d), "initial-cluster-state": "existing",
+                "initial-cluster": "%s=%s" % (node.member(), url(st["advertise"], st["peer_port"]))})
+    write_private(os.path.join(node.mnt, "salvage.json"), json.dumps(cfg, indent=1, sort_keys=True) + "\n")
+    node.run("rm", "-f", name)
+    p = subprocess.run(node.run_cmd("salvage.json", name, isolated=True), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if p.returncode != 0:
+        die("could not start the scratch container: %s" % why(p), 1)
+    try:
+        ok, _ = wait_for(lambda: try_facts_via(node, name), args.start_timeout, 0.2)
+        if not ok:
+            die("the old directory %s did not start as a member within %d s:\n%s\n  (Only a directory that was a lead's can be "
+                "started alone; a learner's cannot.)" % (d, args.start_timeout, node.logs(3, name)), 1)
+        j = node.ctl("local", "get", "--consistency=s", "--from-key", "--min-mod-rev=%d" % (int(since) + 1), "--", "", via=name, timeout=120)
+        kvs = [kv for kv in j.get("kvs") or [] if not base64.b64decode(kv.get("key", "")).startswith(KEYS.encode())]
+        say("%s: %d keys were written after revision %s (the directory is at revision %s)" % (d, len(kvs), since, ok["revision"]))
+        for kv in kvs if args.json else kvs[:args.limit]:
+            k, v = base64.b64decode(kv.get("key", "")), base64.b64decode(kv.get("value", ""))
+            if args.json:
+                say(json.dumps({"key": kv.get("key", ""), "value": kv.get("value", ""), "mod_revision": kv.get("mod_revision")}))
+            else:
+                say("  %s = %s  (revision %s)" % (show_key(k), show_key(v[:60]) + ("..." if len(v) > 60 else ""), kv.get("mod_revision")))
+        if not args.json and len(kvs) > args.limit:
+            say("  ... and %d more (--limit, or --json for all of them with base64 keys and values)" % (len(kvs) - args.limit))
+        say("Deletions made there after that revision are not listed. Nothing was copied anywhere.")
+    finally:
+        node.stop(name, remove=True)
+        try:
+            os.remove(os.path.join(node.mnt, "salvage.json"))
+        except OSError:
+            pass
+    return 0
+
+
+def try_facts_via(node, via):
+    try:
+        f = facts(node, "local", timeout=3, via=via)
+        return f if f["is_leader"] else None
+    except EtcdError:
+        return None
+
+
+# ---------------------------------------------------------------- backup, ctl
+
+def cmd_backup(args):
+    node = Node(args)
+    if not node.running():
+        die("container %s is not running" % node.name, 1)
+    inside = "%s/etcdduet-backup%s.db" % (DATA, "" if args.to else "-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))
+    t0 = time.monotonic()
+    try:
+        node.ctl("local", "snapshot", "save", inside, timeout=3600, text=True)
+    except EtcdError as e:
+        die("snapshot failed: %s" % e, 1)
+    p = node.run("exec", node.name, "etcdutl", "snapshot", "status", inside, "-w", "json")
+    if p.returncode != 0:
+        die("the snapshot was written but etcdutl cannot read it: %s" % why(p), 1)
+    info = json.loads(p.stdout.decode())
+    where = "%s in the data volume %s" % (inside, node.st["data"])
+    if args.to:
+        to = os.path.abspath(os.path.expanduser(args.to))
+        fd = os.open(to, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)     # exists with mode 0600 before any byte arrives
+        os.close(fd)
+        p = node.run("cp", "%s:%s" % (node.name, inside), to)
+        if p.returncode != 0:
+            die("could not copy the snapshot to %s: %s" % (to, why(p)), 1)
+        os.chmod(to, 0o600)
+        where = "%s (%s)" % (to, size(os.path.getsize(to)))
+    say("backup: revision %s, %s keys, hash %s, %s, in %.0f ms: %s"
+        % (info.get("revision"), info.get("totalKey"), info.get("hash"), size(int(info.get("totalSize", 0))), (time.monotonic() - t0) * 1000, where))
+    say("restore it with: etcdutl snapshot restore FILE --data-dir NEW-DIRECTORY (see docs/design.md)")
+    return 0
+
+
+def cmd_ctl(args):
+    node = Node(args)
+    tty = ["-it"] if sys.stdin.isatty() and sys.stdout.isatty() else ["-i"]
+    rest = args.args[1:] if args.args[:1] == ["--"] else args.args
+    # the container carries ETCDCTL_ENDPOINTS, ETCDCTL_CACERT, ETCDCTL_CERT and ETCDCTL_KEY: this is root on this node
+    ep = ["-e", "ETCDCTL_ENDPOINTS=" + node.endpoint("peer")] if args.peer else []
+    os.execvp(node.rt, [node.rt, "exec"] + tty + ep + [node.name, "etcdctl"] + rest)
+
+
+# ---------------------------------------------------------------- quadlet
+
+def cmd_quadlet(args):
+    node = Node(args)
+    st = node.st
+    out = os.path.expanduser(args.out)
+    me = shlex.quote(os.path.abspath(__file__))
+    unit = ["# written by etcdduet %s" % VERSION, "[Unit]", "Description=etcdduet node (etcd, peer %s)" % st["peer"],
+            "Wants=network-online.target", "After=network-online.target", "",
+            "[Container]", "ContainerName=%s" % node.name, "Image=%s" % st["image"]]
+    unit += ["Network=%s" % n for n in st.get("network") or []]
+    unit += ["PublishPort=%s" % p for p in st["publish"]]
+    m = node.mounts()
+    unit += ["Volume=%s" % v for v in m[1::2]]
+    unit += ["Environment=%s" % e for e in node.ctl_env()[1::2]]
+    unit += ["Exec=etcd --config-file %s/etcd.json" % CONF, "", "[Service]",
+             "# A start has to pass the generation check first. `guard` waits up to two minutes for the peer to answer.",
+             "ExecStartPre=%s guard --name %s --conf %s --runtime podman --wait-peer 120" % (me, shlex.quote(node.name), shlex.quote(node.conf)),
+             "# A follow that is sent the lead's database needs the lead to commit a write before it answers; `settle` sees to it.",
+             "ExecStartPost=-%s settle --name %s --conf %s --runtime podman --wait 120" % (me, shlex.quote(node.name), shlex.quote(node.conf)),
+             "Restart=on-failure", "RestartSec=30", "TimeoutStartSec=300", "TimeoutStopSec=60", "",
+             "[Install]", "WantedBy=default.target", ""]
+    text = "\n".join(unit)
+    path = os.path.join(out, node.name + ".container")
+    if args.dry_run:
+        say("# %s\n%s" % (path, text))
+        return 0
+    os.makedirs(out, exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+    say("wrote %s" % path)
+    say("next: etcdduet down --name %s && systemctl --user daemon-reload && systemctl --user start %s.service" % (node.name, node.name))
+    say("promote and rejoin restart the container themselves with `podman`; stop the unit first when you use them,")
+    say("and start it again afterwards. (This unit has not been run by the author: see the README, \"Not measured\".)")
+    return 0
+
+
+# ---------------------------------------------------------------- bundle, load: for servers without a registry
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def image_facts(rt, image):
+    p = subprocess.run([rt, "image", "inspect", image], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if p.returncode != 0:
+        return None
+    j = json.loads(p.stdout.decode())[0]
+    return {"id": j.get("Id", ""), "arch": j.get("Architecture", ""), "os": j.get("Os", ""),
+            "digests": j.get("RepoDigests") or [], "size": j.get("Size", 0)}
+
+
+def cmd_bundle(args):
+    """One tar file with the etcd image and this tool, for a server that cannot reach a registry."""
+    rt, image = args.runtime, args.image
+    info = image_facts(rt, image)
+    if not info:
+        die("image %s is not on this machine; pull it first (%s pull %s)" % (image, rt, image), 1)
+    out = os.path.abspath(os.path.expanduser(args.out))
+    if os.path.exists(out):
+        die("%s exists" % out, 1)
+    d = tempfile.mkdtemp(prefix="etcdduet-bundle-")
+    try:
+        tar = os.path.join(d, "image.tar")
+        p = subprocess.run([rt, "save", "-o", tar, image], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if p.returncode != 0:
+            die("%s save failed: %s" % (rt, why(p)), 1)
+        tool = os.path.abspath(__file__)
+        man = {"etcdduet": VERSION, "created": now_utc(), "image": image, "image_id": info["id"], "image_digests": info["digests"],
+               "arch": info["arch"], "os": info["os"], "saved_with": rt,
+               "files": {"image.tar": {"sha256": sha256_file(tar), "bytes": os.path.getsize(tar)},
+                         "etcdduet": {"sha256": sha256_file(tool), "bytes": os.path.getsize(tool)}}}
+        with tarfile.open(out, "w") as t:
+            data = (json.dumps(man, indent=1, sort_keys=True) + "\n").encode()
+            ti = tarfile.TarInfo("MANIFEST.json")
+            ti.size, ti.mtime, ti.mode = len(data), int(time.time()), 0o644
+            t.addfile(ti, io.BytesIO(data))
+            t.add(tool, arcname="etcdduet")
+            t.add(tar, arcname="image.tar")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    say("wrote %s (%s): %s for %s/%s, and etcdduet %s" % (out, size(os.path.getsize(out)), image, info["os"], info["arch"], VERSION))
+    say("sha256 of the file: %s (compare it on the server before loading: the checksums inside only detect damage)" % sha256_file(out))
+    say("on the server: tar -xf %s etcdduet && ./etcdduet load --in %s" % (os.path.basename(out), os.path.basename(out)))
+    return 0
+
+
+def cmd_load(args):
+    rt = args.runtime
+    src = os.path.abspath(os.path.expanduser(args.infile))
+    d = tempfile.mkdtemp(prefix="etcdduet-load-")
+    try:
+        try:
+            with tarfile.open(src) as t:
+                names = t.getnames()
+                if "MANIFEST.json" not in names or "image.tar" not in names:
+                    die("%s is not a file written by `etcdduet bundle`" % src, 1)
+                man = json.loads(t.extractfile("MANIFEST.json").read().decode())
+                for n in ("image.tar", "etcdduet"):
+                    m = t.getmember(n)
+                    if not m.isfile():
+                        die("%s: %s is not a regular file" % (src, n), 1)
+                    with t.extractfile(m) as fin, open(os.path.join(d, n), "wb") as fout:
+                        shutil.copyfileobj(fin, fout, 1 << 20)
+        except (tarfile.TarError, OSError, ValueError, KeyError) as e:
+            die("cannot read %s: %s" % (src, e), 1)
+        for n, want in sorted(man["files"].items()):
+            got = sha256_file(os.path.join(d, n))
+            if got != want["sha256"]:
+                die("%s: %s does not match its checksum (expected %s, found %s); the file is damaged" % (src, n, want["sha256"], got), 1)
+        host = {"aarch64": "arm64", "x86_64": "amd64"}.get(platform.machine(), platform.machine())
+        if man.get("arch") and man["arch"] != host:
+            say("WARNING: the image in this bundle is for %s; this machine is %s. etcd will not run here from it." % (man["arch"], host))
+        p = subprocess.run([rt, "load", "-i", os.path.join(d, "image.tar")], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if p.returncode != 0:
+            die("%s load failed: %s" % (rt, why(p)), 1)
+        info = image_facts(rt, man["image"])
+        if not info:
+            die("%s load returned, but the image %s is not there" % (rt, man["image"]), 1)
+        say("checksums match; loaded %s (%s/%s, id %s) from a bundle made %s with etcdduet %s"
+            % (man["image"], info["os"], info["arch"], info["id"][:19], man.get("created"), man.get("etcdduet")))
+        if info["id"] != man.get("image_id"):
+            say("note: the image id differs from the one recorded in the bundle (%s); runtimes name images differently, "
+                "the tar file itself matched its checksum" % str(man.get("image_id"))[:19])
+        if args.install:
+            dest = os.path.join(os.path.expanduser(args.install), "etcdduet")
+            shutil.copyfile(os.path.join(d, "etcdduet"), dest)
+            os.chmod(dest, 0o755)
+            say("installed %s (etcdduet %s)" % (dest, man.get("etcdduet")))
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    return 0
+
+
+# ---------------------------------------------------------------- version
+
+def cmd_version(args):
+    rt = args.runtime
+    say("etcdduet %s" % VERSION)
+    say("python %s, %s %s %s" % (platform.python_version(), platform.system(), platform.release(), platform.machine()))
+    p = subprocess.run([rt, "version", "--format", "{{.Client.Version}}"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    client = p.stdout.decode().strip() or "?"
+    p = subprocess.run([rt, "version", "--format", "{{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    say("runtime %s: client %s, server %s" % (rt, client, p.stdout.decode().strip() or "(none: podman runs without one, or it is not reachable)"))
+    info = image_facts(rt, args.image)
+    if not info:
+        say("image %s: not on this machine" % args.image)
+        return 0
+    say("image %s: id %s, %s/%s, %s" % (args.image, info["id"], info["os"], info["arch"], size(info["size"])))
+    for dg in info["digests"]:
+        say("image digest %s" % dg)
+    p = subprocess.run([rt, "run", "--rm", "--network", "none", args.image, "etcd", "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    say("etcd in the image: %s" % "; ".join(ln.strip() for ln in p.stdout.decode().splitlines() if ln.strip()))
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="etcdduet", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--version", action="version", version="etcdduet " + VERSION)
+    sub = ap.add_subparsers(dest="cmd")
+    rt = os.environ.get("ETCDDUET_RUNTIME") or ("podman" if shutil.which("podman") else "docker")
+    image = os.environ.get("ETCDDUET_IMAGE", DEFAULT_IMAGE)
+
+    def runtime(p):
+        p.add_argument("--runtime", default=rt, choices=["podman", "docker"],
+                       help="default: $ETCDDUET_RUNTIME, else podman if installed, else docker")
+
+    def node(p):
+        p.add_argument("--name", default="etcdduet", help="container name (default: etcdduet)")
+        p.add_argument("--conf", help="directory for this node's settings and certificates (default: ~/.config/etcdduet/NAME)")
+        runtime(p)
+
+    p = sub.add_parser("secret", help="make the file both servers share: a private CA, certificates and root's password")
+    p.add_argument("--host", action="append", default=[], required=True,
+                   help="address or name of a server as the other one reaches it; give it once per server")
+    p.add_argument("--days", type=int, default=3650, help="how long the certificates are valid (default 3650)")
+    p.add_argument("--out", help="write the file here with mode 0600 (default: print it)")
+    p.set_defaults(fn=cmd_secret)
+
+    p = sub.add_parser("up", help="start this node; the first time as lead or follow, later as whatever it was")
+    node(p)
+    p.add_argument("--role", choices=["lead", "follow"], help="first start only: lead creates the cluster, follow joins the peer's as a learner")
+    p.add_argument("--advertise", help="first start only: address or name at which the other server reaches this one")
+    p.add_argument("--peer", help="first start only: the other server's address or name")
+    p.add_argument("--secret-file", help="first start only: the file written by `etcdduet secret`")
+    p.add_argument("--data", help="first start only: named volume or absolute host directory for the data (default: etcdduet-data)")
+    p.add_argument("--image", default=image)
+    p.add_argument("--client-port", type=int, default=CPORT, help="port of both nodes for clients (default 2379)")
+    p.add_argument("--peer-port", type=int, default=PPORT, help="port of both nodes for each other (default 2380)")
+    p.add_argument("--network", action="append", help="container network, repeatable")
+    p.add_argument("--publish", action="append", help="port mapping, repeatable (default: CLIENT-PORT:2379 and PEER-PORT:2380)")
+    p.add_argument("--peer-probe", help="first start only: HOST:PORT at which this host reaches the peer's peer port, when that is "
+                                        "not PEER:PEER-PORT (NAT, container networks); `guard` asks it")
+    p.add_argument("--etcd-option", action="append", help="one more etcd setting as NAME=VALUE, repeatable (configuration file names)")
+    p.add_argument("--when-peer-unreachable", choices=["refuse", "start"],
+                   help="what a returning lead does when it cannot ask the peer (default refuse, see `guard`)")
+    p.add_argument("--wait-peer", type=float, default=0, help="on a restart: seconds to keep asking an unreachable peer (default 0)")
+    p.add_argument("--start-timeout", type=int, default=120, help="seconds to wait for etcd to start (default 120)")
+    p.add_argument("--wait", type=float, default=120, help="seconds to wait for a learner to catch up (default 120)")
+    p.add_argument("--dry-run", action="store_true", help="print the container commands and change nothing")
+    p.set_defaults(fn=cmd_up)
+
+    p = sub.add_parser("settle", help="wait until this node's etcd answers; while a follow does not, give the lead a write to commit")
+    node(p)
+    p.add_argument("--wait", type=float, default=120, help="seconds to wait (default 120)")
+    p.set_defaults(fn=cmd_settle)
+    p = sub.add_parser("down", help="remove this node's container (data and config are kept)")
+    node(p)
+    p.set_defaults(fn=cmd_down)
+
+    p = sub.add_parser("guard", help="may this node's etcd start? asks the peer which generation it leads (exit 0 yes, 1 no)")
+    node(p)
+    p.add_argument("--when-peer-unreachable", choices=["refuse", "start"], help="override the node's setting for this run")
+    p.add_argument("--wait-peer", type=float, default=0, help="seconds to keep asking an unreachable peer (default 0)")
+    p.set_defaults(fn=cmd_guard)
+
+    p = sub.add_parser("status", help="roles, generation, how far the follow is behind, and a marker write")
+    node(p)
+    p.add_argument("--timeout", type=float, default=5, help="seconds to wait for the marker (default 5)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_status)
+
+    p = sub.add_parser("verify", help="compare this node's keys with the peer's at one revision: values, revisions, leases")
+    node(p)
+    p.add_argument("--prefix", help="only keys that start with this")
+    p.add_argument("--keys-only", action="store_true", help="compare keys and their revisions without fetching the values")
+    p.add_argument("--hash", action="store_true", help="compare etcd's history hash instead (fetches the follow's whole database)")
+    p.add_argument("--page", type=int, default=2000, help="keys per request (default 2000)")
+    p.add_argument("--wait", type=float, default=0, help="keep comparing for up to this many seconds")
+    p.add_argument("--limit", type=int, default=10, help="differences to print (default 10)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_verify)
+
+    p = sub.add_parser("switch", help="planned change of roles, run on the follow: it becomes the lead without losing a write")
+    node(p)
+    p.add_argument("--timeout", type=float, default=30, help="seconds to wait for this node to be in sync and for the leadership to move (default 30)")
+    p.set_defaults(fn=cmd_switch)
+
+    p = sub.add_parser("promote", help="the lead is gone: rebuild a one-member cluster from this follow's copy (can lose writes)")
+    node(p)
+    p.add_argument("--accept-data-loss", action="store_true",
+                   help="required: writes the old lead accepted but this node never received are lost")
+    p.add_argument("--bump-revision", type=int, default=BUMP,
+                   help="move the revision forward by this much so that no revision the old lead gave out is given out again "
+                        "(default %d; 0 keeps the revision and the watches' history)" % BUMP)
+    p.add_argument("--force", action="store_true", help="promote even though the lead is reachable")
+    p.add_argument("--start-timeout", type=int, default=120, help="seconds to wait for etcd to start (default 120)")
+    p.set_defaults(fn=cmd_promote)
+
+    p = sub.add_parser("rejoin", help="make this node a learner of the peer again, on a new directory; the old one is kept")
+    node(p)
+    p.add_argument("--yes", action="store_true", help="do it; without this the command only shows what would happen")
+    p.add_argument("--fresh", action="store_true", help="also when this node already follows the peer: fetch a new copy")
+    p.add_argument("--wait", type=float, default=120, help="seconds to wait for the learner to catch up (default 120)")
+    p.set_defaults(fn=cmd_rejoin)
+
+    p = sub.add_parser("salvage", help="list what an old data directory of this node holds that was written after the promote")
+    node(p)
+    p.add_argument("--dir", help="the old directory (default: the most recent one)")
+    p.add_argument("--since", type=int, help="list keys modified after this revision (default: the revision `promote` started from)")
+    p.add_argument("--limit", type=int, default=20, help="keys to print (default 20)")
+    p.add_argument("--json", action="store_true", help="one JSON object per key, keys and values in base64")
+    p.add_argument("--start-timeout", type=int, default=60)
+    p.set_defaults(fn=cmd_salvage)
+
+    p = sub.add_parser("backup", help="take a snapshot of this node and check it with etcdutl")
+    node(p)
+    p.add_argument("--to", help="copy the snapshot to this file on the host (mode 0600)")
+    p.set_defaults(fn=cmd_backup)
+
+    p = sub.add_parser("ctl", help="etcdctl on this node as root: etcdduet ctl -- member list")
+    node(p)
+    p.add_argument("--peer", action="store_true", help="talk to the peer's etcd instead of this node's")
+    p.add_argument("args", nargs=argparse.REMAINDER)
+    p.set_defaults(fn=cmd_ctl)
+
+    p = sub.add_parser("quadlet", help="write a Podman Quadlet unit for a node that `up` has set up")
+    node(p)
+    p.add_argument("--out", default="~/.config/containers/systemd")
+    p.add_argument("--dry-run", action="store_true", help="print the unit")
+    p.set_defaults(fn=cmd_quadlet)
+
+    p = sub.add_parser("bundle", help="write the etcd image and this tool into one file, for a server without a registry")
+    runtime(p)
+    p.add_argument("--image", default=image)
+    p.add_argument("--out", required=True)
+    p.set_defaults(fn=cmd_bundle)
+
+    p = sub.add_parser("load", help="check a bundle's checksums and load its image into the runtime")
+    runtime(p)
+    p.add_argument("--in", dest="infile", required=True)
+    p.add_argument("--install", help="also copy the bundled etcdduet into this directory")
+    p.set_defaults(fn=cmd_load)
+
+    p = sub.add_parser("version", help="the tool, Python, the runtime, the image and the etcd in it")
+    runtime(p)
+    p.add_argument("--image", default=image)
+    p.set_defaults(fn=cmd_version)
+
+    args = ap.parse_args()
+    if not args.cmd:
+        ap.print_help()
+        return 2
+    try:
+        return args.fn(args)
+    except EtcdError as e:
+        die(str(e))
+    except FileNotFoundError as e:
+        die("%s not found" % (e.filename or "container runtime"))
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

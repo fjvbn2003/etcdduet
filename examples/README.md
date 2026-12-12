@@ -1,0 +1,291 @@
+# etcdduet on two servers, in the order you would do it
+
+The two servers here are `192.0.2.1` (server 1, the first lead) and
+`192.0.2.2` (server 2, the first follow). These are documentation addresses:
+replace them with the addresses at which each server reaches the other.
+
+Nothing on this page was run between two real servers. Every command on it
+was run on the test rig, where the "two servers" are two containers on one
+machine with a network between them that the test can cut
+([docs/scenarios.md](../docs/scenarios.md)). The output blocks are copied
+from that rig's log, so the addresses in them are the rig's (10.112.7.11 and
+10.112.7.12) and the container is called `ed-a` or `ed-b`.
+
+## 0. What each server needs
+
+- Python 3.6 or newer, and Podman or Docker.
+- The etcd image `gcr.io/etcd-development/etcd:v3.7.4`.
+- `openssl` on the one machine where you run `etcdduet secret`.
+- Port 2380 open between the two servers, port 2379 open to your
+  applications and between the two servers (the tool on one server asks the
+  other server's etcd through it).
+- The file `bin/etcdduet` of this repository, anywhere on the `PATH`.
+
+A server that cannot reach a registry gets the image and the tool as one
+file. On a machine that can pull:
+
+```sh
+docker pull gcr.io/etcd-development/etcd:v3.7.4      # or: podman pull
+etcdduet bundle --out etcdduet-bundle.tar
+```
+
+Copy `etcdduet-bundle.tar` to both servers, compare the SHA-256 that `bundle`
+printed with `sha256sum etcdduet-bundle.tar` (or `shasum -a 256`) there, and:
+
+```sh
+tar -xf etcdduet-bundle.tar etcdduet
+./etcdduet load --in etcdduet-bundle.tar --install /usr/local/bin
+```
+
+The image in a bundle is for the architecture of the machine that made it.
+`load` warns when that is not the architecture of the server.
+
+## 1. One secret file for the pair
+
+On either server, or on your own machine:
+
+```sh
+etcdduet secret --host 192.0.2.1 --host 192.0.2.2 --out etcdduet.secret
+```
+
+The certificates are valid for exactly the two names given here, so use the
+same names in every later command. Copy the file to both servers over a
+channel you trust (`scp`), keep its mode at 0600, and delete the copies once
+both nodes are up: each node keeps what it needs in its own config directory.
+
+## 2. Server 1: the lead
+
+```sh
+etcdduet up --role lead --advertise 192.0.2.1 --peer 192.0.2.2 --secret-file etcdduet.secret
+```
+
+```text
+node up as lead in 2006 ms (new cluster 768c27d5a667ffd9, generation 1, TLS and authentication on)
+```
+
+Options worth deciding now, because they are fixed at the first start:
+
+- `--data /srv/etcd` keeps the data in a host directory instead of the named
+  volume `etcdduet-data`.
+- `--publish 192.0.2.1:2380:2380 --publish 2379:2379` binds the peer port to
+  the address of the link between the servers only.
+- `--etcd-option auto-compaction-retention=1h` and other settings of etcd's
+  configuration file. etcd does not compact by itself unless told to.
+- `--when-peer-unreachable start`: see step 8.
+
+## 3. Server 2: the follow
+
+```sh
+etcdduet up --role follow --advertise 192.0.2.2 --peer 192.0.2.1 --secret-file etcdduet.secret
+```
+
+```text
+node up as follow (learner) of 10.112.7.11 in 2121 ms; caught up to raft index 12, revision 2, 407 ms after its container started
+```
+
+## 4. Look at it
+
+On either server:
+
+```sh
+etcdduet status
+etcdduet verify
+```
+
+```text
+this node                          lead (voting member, leader), etcd 3.7.4, generation 1, revision 5, raft index 15, db 20.5 kB
+peer                               follow (learner), etcd 3.7.4, generation 1, revision 5, raft index 15, db 20.5 kB
+the follow is behind by            0 raft entries (lead at 15)
+a write here reaches the follow    yes, readable there 53 ms after the write returned (one read costs 58 ms)
+certificates                       valid until 2036-12-07 (3649 days)
+HEALTHY
+```
+
+`status` exits 0 when it says HEALTHY and 1 when it says DEGRADED, so it can
+be a monitoring check. On the lead it writes a marker key and reads it back
+from the follow; the time it prints includes starting one `etcdctl` in a
+container for the read, and says how much that alone costs.
+
+## 5. Applications
+
+- Give applications **the lead's address** for everything they write, watch
+  or lock. The follow refuses all of that. It answers serializable reads
+  only, and a client library that is given both addresses will send some
+  requests to the follow and get "rpc not supported for learner".
+- TLS files for applications are in the node's config directory,
+  `~/.config/etcdduet/etcdduet/mount/`: `ca.crt`, `client.crt`,
+  `client.key`. Do not hand out `root.crt`.
+- Create a user for each application. The password goes to `etcdctl` on
+  standard input, not on the command line:
+
+  ```sh
+  etcdduet ctl -- user add app --interactive=false < app-password-file
+  etcdduet ctl -- role add app-rw
+  etcdduet ctl -- role grant-permission --prefix=true app-rw readwrite app/
+  etcdduet ctl -- user grant-role app app-rw
+  ```
+
+- After `switch` or `promote` the lead is the other server. Nothing redirects
+  clients: change the address they use (your DNS name, your load balancer,
+  your configuration).
+
+`etcdduet ctl -- ARGS` is `etcdctl ARGS` on this node as root. Do not add
+`--endpoints`, `--cacert`, `--cert` or `--key`: the container already has
+them in its environment and `etcdctl` treats the duplicate as a fatal error.
+`etcdduet ctl --peer -- ARGS` asks the other node.
+
+## 6. Start at boot (Podman)
+
+```sh
+etcdduet quadlet
+etcdduet down
+systemctl --user daemon-reload
+systemctl --user start etcdduet.service
+loginctl enable-linger "$USER"
+```
+
+The unit runs `etcdduet guard` before every start (step 8) and `etcdduet
+settle` after it, which waits until etcd answers and, for a follow, gives
+the lead a small write to commit meanwhile
+([docs/design.md](../docs/design.md#joining-two-things-etcd-does-to-a-new-learner)).
+**This unit was
+never started by the author**: there was no Podman and no systemd where 0.1.0
+was developed. `etcdduet quadlet --dry-run` prints it without writing
+anything. With Docker there is no unit; the containers have no restart policy
+on purpose, so after a reboot run `etcdduet up` from your own boot script.
+If something else starts the container (`docker start`), run `etcdduet
+settle` afterwards.
+
+## 7. Planned work on the lead's server: switch
+
+While both servers are up, on the **follow** (server 2):
+
+```sh
+etcdduet switch
+```
+
+Server 2 takes the leadership. No acknowledged write is lost; a client sees
+a pause of well under a second and a refused request or two that it must
+retry on the new lead ([docs/scenarios.md](../docs/scenarios.md#e10)). The
+old lead is removed from the cluster and its etcd stops by itself. Bring it
+back as the follow, on server 1:
+
+```sh
+etcdduet rejoin --yes
+```
+
+Point the applications at server 2, do the work on server 1, and switch back
+the same way: `switch` on server 1, `rejoin --yes` on server 2.
+
+`switch` is always run on the server that takes over, so that this server
+writes its own new role into its own state file
+([docs/design.md](../docs/design.md#switch)). Run on the lead it refuses and
+says where to run it.
+
+## 8. After a reboot or a power loss
+
+`etcdduet up` without options restarts a node as whatever it was. Before it
+starts etcd it runs `guard`, which asks the other server which generation it
+leads:
+
+- The follow always starts.
+- The lead starts when the follow answers, or when the follow's etcd is at
+  least running (a follow waiting for its lead).
+- The lead does **not** start when it cannot reach the other server at all.
+  It cannot know whether the follow was promoted while it was away, and
+  starting would bring back an old cluster next to the new one.
+
+So after a power loss: start the follow, then the lead, or start the lead
+with `etcdduet up --wait-peer 300`, which keeps asking for five minutes.
+
+If server 2 is dead and you know it was never promoted, say so:
+
+```sh
+etcdduet up --when-peer-unreachable start
+```
+
+Setting this at the first `up` makes it the node's standing answer. Then a
+lead that returns while the link is cut, after the follow was promoted, comes
+up as a second cluster. The default trades availability for not having to
+untangle that.
+
+## 9. Server 1 is gone: promote
+
+On server 2:
+
+```sh
+etcdduet promote                       # says what it would do and what it can cost; changes nothing
+etcdduet promote --accept-data-loss
+```
+
+This builds a new one-member cluster from server 2's copy. What it costs:
+
+- Writes the lead acknowledged and had not sent to the follow yet are lost
+  to the pair. If the link was down before the lead died, that is everything
+  since the link went down.
+- The promoted node is a **new cluster**: clients must log in again and open
+  their watches again. A watch reopened at a revision remembered from before
+  gets "compacted": the revision moves forward by 1,000,000 so that old and
+  new revisions cannot be confused.
+- Leases and the keys attached to them come along; their time to live starts
+  again.
+- A client that goes on using a token from the old lead is not told to log in
+  again: its requests hang until its own timeout, for as long as the new
+  cluster's raft index is below the one in the token
+  ([docs/scenarios.md](../docs/scenarios.md#e06)). Restart the applications
+  or make them log in again.
+
+Then point the applications at server 2.
+
+## 10. Server 1 comes back: rejoin, and what only it had
+
+On server 1, `etcdduet up` now refuses:
+
+```text
+REFUSED: the peer leads generation 2 (cluster ...) since ...; this node holds generation 1 (cluster ...). Starting it would bring back an old cluster next to the new one. Run `etcdduet rejoin` here
+```
+
+```sh
+etcdduet rejoin            # says what it would do; changes nothing
+etcdduet rejoin --yes
+etcdduet verify
+```
+
+Server 1 starts on a new, empty directory as the follow of server 2. Its old
+directory is kept. To see the writes that only server 1 had when it died:
+
+```sh
+etcdduet salvage
+etcdduet salvage --json > only-on-old-lead.jsonl     # keys and values in base64
+```
+
+`salvage` starts the old directory in a container without a network, lists
+the keys written after the revision the new cluster was built from, and
+stops it. It copies nothing. Whether to write any of those keys into the
+running pair is your decision, key by key: the applications have been
+working against the new cluster in the meantime. Deletions made on the old
+lead in its last moments are not listed.
+
+Never start the old lead's container directly with `docker start` or
+`podman start`. That skips the guard, and the old lead comes up as a second
+cluster that accepts writes. If it happened: `etcdduet status` says TWO
+CLUSTERS, `etcdduet verify` lists the differences, and `etcdduet rejoin
+--yes` on the side you give up ends it.
+
+Old directories are never deleted by the tool. `etcdduet status` lists them;
+remove them from the data volume yourself when you no longer need them.
+
+## 11. Backups
+
+A follow is a second copy, not a backup: a deleted key is deleted on both
+servers a moment later.
+
+```sh
+etcdduet backup --to /backup/etcd-$(date +%Y%m%d).db
+```
+
+It works on either node (take it on the follow to keep the load off the
+lead), checks the file with `etcdutl snapshot status` and prints the
+revision, the number of keys and the hash. The file is as secret as the
+data. Restoring a backup into a pair is not a command of etcdduet 0.1.0 and
+was not measured; it is `etcdutl snapshot restore` and a new first start.

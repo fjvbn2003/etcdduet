@@ -1,0 +1,406 @@
+# Design
+
+Why etcdduet is built the way it is. What each scenario measured, with the
+numbers, is in [scenarios.md](scenarios.md).
+
+## The problem
+
+etcd decides by majority. Two voting members need both of them for a
+majority, so a pair of voters stops accepting writes when either one stops:
+it is less available than a single member (scenario e02 shows it). The usual
+answer is a third member. This tool is for the site where there is no third
+server.
+
+With two servers the choice is which one of them the cluster can live
+without. etcdduet makes that choice explicit:
+
+- Server 1 runs the only **voting member** ("lead"). It has its quorum of one
+  and takes every write, alone if it must.
+- Server 2 runs a **learner** ("follow"): a member that receives every change
+  through the same replication stream as a voter but does not vote. It can
+  stop, restart or be cut off without the lead noticing anything but a
+  warning in its log.
+
+Nothing changes roles by itself. There is nobody who could decide: with two
+nodes, a node that cannot reach the other cannot tell "the other is dead"
+from "the wire is cut", and whatever rule it follows is wrong in one of the
+two cases. So a person decides, with one of three commands:
+
+| Command | When | Loses writes? |
+|---|---|---|
+| `switch` | both nodes are up; planned work on the lead's server | no |
+| `promote --accept-data-loss` | the lead is gone; run on the follow | whatever the lead acknowledged and the follow had not received yet |
+| `rejoin --yes` | a node comes back after the other was promoted | that node's own copy is set aside, not deleted |
+
+## What was explored first (e00)
+
+The plan was to turn an orphaned learner into a lone voter with etcd's
+`--force-new-cluster`, which exists for "the majority is lost for good". It
+does not work for a learner. Measured on etcd 3.7.4
+([`test/results/0.1.0-arm64-docker-e00.log`](../test/results/0.1.0-arm64-docker-e00.log)):
+
+```text
+panic: removed all voters
+
+goroutine 150 [running]:
+go.etcd.io/raft/v3.(*raft).applyConfChange(...)
+	go.etcd.io/raft/v3@v3.7.0/raft.go:1967 +0x248
+```
+
+`--force-new-cluster` rewrites the membership to "only this member" and keeps
+the member's kind. This member is a learner, so the result is a cluster
+without a voter, and raft refuses that with a panic. The container exits
+with status 2. The data directory is not damaged by the attempt: the same
+log restores it afterwards.
+
+What does work is building a **new** one-member cluster from the learner's
+copy of the data, and that is what `promote` does:
+
+1. If the learner still answers, `etcdctl snapshot save` against it. A
+   learner whose lead is dead keeps answering this (and serializable reads).
+2. If it does not answer, its database file `member/snap/db` is used as it is
+   on disk, with `--skip-hash-check` (the file has no integrity hash, which
+   only a snapshot taken through the API has). A learner that was restarted
+   after the lead died is in this state: it never opens its client port
+   (scenario e04).
+3. `etcdutl snapshot restore` into a new directory, as a one-member cluster
+   with a new cluster token.
+4. Start etcd on the new directory, write the generation record.
+
+The consequences are the ones a restore has, and they are the honest price
+of a two-node pair:
+
+- **A new cluster ID and a new member ID.** The old lead and the promoted
+  node are two different clusters from then on. They refuse to talk to each
+  other (scenario e08: "request cluster ID mismatch" in both logs, no panic
+  on 3.7.4), so they cannot corrupt each other, and they cannot merge either.
+- **Revisions.** By default the revision is moved forward by 1,000,000 and
+  everything before it is marked compacted (`--bump-revision 1000000
+  --mark-compacted`). A client that reopens a watch at a revision it
+  remembers from the old cluster gets a clear "compacted" answer instead of
+  silently missing or re-reading events. `--bump-revision 0` keeps the
+  revision where the follow was; then the same revision numbers can mean
+  different writes on the old and the new cluster.
+- **Leases come along and start again.** A lease and its keys are in the
+  snapshot; the time to live restarts at its full length on the promoted node
+  (scenario e06). A client that kept its lease ID can go on renewing it.
+- **Users, roles and the password come along. Tokens do not**, and a client
+  that still holds one does not get a clean refusal. etcd's default (simple)
+  token ends in the raft index at which it was issued, and a server waits
+  until it has applied that index before it looks the token up. The promoted
+  node is a new cluster whose raft index starts near zero, so a request with
+  an old token **hangs until the client's own timeout** instead of failing
+  with "invalid auth token"; only when the new cluster's index has passed the
+  number in the token does it answer 401 (scenario e06 measured both: a
+  timeout at raft index 4, "401 etcdserver: invalid auth token" at 45, for a
+  token issued at index 15). A lead that ran for months has an index in the
+  millions. Plan to restart the clients, or make them log in again, after a
+  `promote`. JWT tokens carry no such index; etcdduet 0.1.0 does not set
+  them up and they were not measured.
+- **Every watch must be opened again.** The connection to the old lead is
+  gone in any case.
+
+## Joining: two things etcd does to a new learner
+
+`rejoin`, and `up` for a follow's first start, add the node as a learner and
+start it on an empty directory. Two behaviours of etcd 3.7.4 were measured
+there and shaped the code.
+
+**The first answer can take seven seconds.** A new member announces itself
+with a write through raft ("publish"). Sometimes that first write is lost
+while the member is still receiving its copy, and etcd retries only after
+its seven-second timeout; the client port opens after the retry. The joins
+in the logs took either about half a second or about seven and a half
+seconds from container start to the first answer, with nothing in between
+(scenarios e07, e10, e20). The data was complete long before: in e07 the
+database snapshot was applied 57 ms after the start.
+
+**On an idle cluster, a member that is sent the database may never answer.**
+When the lead's raft log no longer holds the entries a member needs (after
+10,000 entries by default), the member is sent the whole database: a new
+member, or a follow that was away for long. If no client writes at that
+moment, the member's announcement can be refused with "etcdserver: too many
+requests" and retried without a pause, for as long as nothing commits. It
+does not happen every time; when it does, the follow serves nothing and
+writes thousands of log lines a second (scenario e21 counts the lines and
+the bytes; the first time it was seen, in a run that was not kept, a follow
+had written 520 MB in under four minutes). One committed write on the lead
+ends it.
+
+So wherever etcdduet waits for a follow to answer (`up`, `rejoin`, `settle`)
+it writes the key `__etcdduet__/join` on the lead once a second until the
+follow answers. The key stays; it is as harmless as the marker of `status`.
+A follow started without the tool gets no such write: the Quadlet unit
+therefore runs `etcdduet settle` after every start, and after a bare `docker
+start` it is the command to run. With Docker (log drivers `json-file` and
+`local`) the tool also creates the containers with a log limit of three
+files of 50 MB, so that no etcd message, this one or another, can fill the
+disk. With Podman no limit is set; that combination was not measured.
+
+Both are reported in [scenarios.md](scenarios.md#upstream) as things to take
+to the etcd project.
+
+## Generations and their directories
+
+Every `promote` and `switch` starts a new **generation**. A node's data
+volume holds one directory for each time the node was set up, promoted or
+joined, named after the generation it was made in (a node that takes the
+lead by `switch` stays on the directory it has):
+
+```text
+/etcd-data/gen-1      the first cluster
+/etcd-data/gen-2      made in generation 2: by promote on the promoted node, by rejoin on the node that joined it
+/etcd-data/gen-2.2    the same generation joined a second time (rejoin --fresh)
+```
+
+No command deletes a directory. `rejoin` starts the node on a new, empty
+directory and `promote` restores into a new one; both leave the old one
+where it is. `status` lists old directories, and removing them is the
+operator's decision. This costs disk
+and buys the one thing a two-node pair cannot have otherwise: after a
+`promote`, the writes that only the old lead had are still on its disk, and
+`salvage` can list them.
+
+The current generation is recorded in two places: in the node's own
+`state.json` (what this node believes) and in the key `__etcdduet__/gen` of
+the keyspace (what the cluster says: generation, lead, since when, how it
+came to be, and for a promote the revision it was built from). The tool's
+keys live under `__etcdduet__/`; `verify` compares them like any other key.
+
+## guard: an old lead must not come back alone
+
+The dangerous moment of this design is the return of an old lead after a
+promote. Its data directory says "I am a one-member cluster", it has its
+quorum of one, and etcd will start and accept writes. Three members protect
+themselves against this by majority; two cannot.
+
+`guard` is the check that runs before etcd is started: `etcdduet up` runs it
+on every restart, and the Quadlet unit has it as `ExecStartPre`. The
+containers are created **without a restart policy**, so the container runtime
+never restarts etcd behind the guard's back. The decision:
+
+| This node was | The peer answers | Decision |
+|---|---|---|
+| follow | anything, or nothing | start. A learner alone accepts no write. |
+| lead, no follow ever joined | nothing | start. Nobody could have been promoted. |
+| lead | as a follow of the same cluster | start |
+| lead | as the lead of a newer generation or of another cluster | **refuse**: "Run `etcdduet rejoin` here" |
+| lead | no client answer, but its peer port answers with this cluster's ID | start. The peer is a learner waiting for its lead: it was not promoted. |
+| lead | nothing at all | **refuse** by default; `--when-peer-unreachable start` starts and says what that risks |
+
+The fifth row exists because of a deadlock that was measured, not foreseen:
+after both servers lose power, the follow's etcd serves no client until its
+lead is back (it cannot even answer "which generation?"), and the lead would
+wait for an answer forever. etcd's peer port answers from the first moment
+and puts the cluster ID in a response header; a promoted node has a different
+cluster ID. Scenario e09 runs the power-loss case. This is the one request
+the tool makes itself, from the host, instead of through `etcdctl`: it needs
+the peer's port 2380 to be reachable from the host (`--peer-probe HOST:PORT`
+names another address for it).
+
+What guard does **not** cover:
+
+- **A bare `docker start` or `podman start`** of the old lead's container
+  asks nobody. Scenario e09 does it: the old lead comes up and accepts writes
+  next to the new one. `status` then says TWO CLUSTERS, and `rejoin` on the
+  node whose side you give up repairs it; what that side alone held is still
+  in its old directory.
+- **Unreachable is not dead.** With the default (`refuse`), a lead that
+  returns while the other server is down stays down until a person looks.
+  That is the safe side and it costs availability. With `start`, a lead that
+  returns while the link is cut and the follow has been promoted becomes a
+  second cluster. Choose per site; there is no setting that is right in both
+  cases.
+- **A promote while the lead is alive.** If the link is cut and someone
+  promotes the follow, both sides take writes (scenario e08). guard only
+  speaks when a node starts; the running old lead is not stopped by anything.
+  Stop the old lead first if you can reach it.
+
+## Why the lead is started twice the first time
+
+`up --role lead` on an empty volume:
+
+1. starts etcd once in a container **without any network**, with
+   `initial-cluster-state: new`; creates the user `root` with the password
+   from the secret file (on standard input), grants the root role, writes the
+   generation record, enables authentication; stops it;
+2. starts the real container with `initial-cluster-state: existing`.
+
+The first step means the member is never reachable without authentication.
+The second means the configuration on disk can never create a cluster: if the
+data directory is lost (a wiped volume, a wrong mount), etcd refuses to start
+with "cannot fetch cluster info from peer urls" instead of coming up as a
+new, empty cluster under the old address, which the follow's applications
+would happily read as "everything was deleted" (scenario e09).
+
+## Why the tool is root by certificate
+
+etcd has two ways to know who a client is: a user name and password that
+buys a token, or the common name of a TLS client certificate. A learner
+refuses the login call ("rpc not supported for learner"), so with passwords
+alone nobody could ask the follow anything, including `status` and `verify`.
+The secret file therefore contains a client certificate with the common name
+`root`; etcd 3.7.4 accepts it on a learner for serializable reads and
+snapshots. It is the tool's own key and should not be handed to applications
+(see [SECURITY.md](../SECURITY.md)).
+
+Two things about this were measured in e01 and are worth knowing:
+
+- A token that a client obtained from the lead **is** accepted by the learner
+  for serializable reads, as long as the learner has heard of it.
+- etcd's JSON gateway ignores the certificate's common name ("CommonName of
+  client sending a request against gateway will be ignored"), so the root
+  certificate is root only over gRPC.
+
+## The peer port takes one certificate
+
+All certificates come from one private CA, and etcd's peer port (2380)
+accepts by default any certificate that CA signed. Before this was closed,
+the certificate meant for applications was let in there: it could list the
+members and, being a "peer" as far as TLS is concerned, speak raft. The
+generated configuration therefore sets `allowed-cn` on the peer port to the
+common name of the node certificate (`etcdduet-node`); scenario e16 checks
+that the application certificate and root's client certificate are refused.
+
+etcd has a second check on that port: it compares the names in a peer's
+certificate with the address the connection comes from, and refuses the
+connection when they do not match ("rejected connection on peer endpoint ...
+does not match any of DNSNames"). That address is the peer's own only when
+nothing rewrites it. Behind a container runtime's port forwarding it can be
+a gateway's, and then the two members would refuse each other. The tool
+turns this second check off (`skip-client-san-verification`) and relies on
+the common name. What was measured is the tool's own request from the host
+through Docker Desktop's forwarding: refused with the address check on,
+accepted with it off. Peer traffic between two real hosts was not measured
+in either setting.
+
+`allowed-cn` is a list in the configuration file of etcd 3.7.4. Other etcd
+versions were not tried.
+
+## verify: comparing a voter with a learner
+
+etcd's own consistency check, `etcdctl endpoint hashkv`, is refused by a
+learner. `verify` therefore reads both nodes with **serializable** range
+requests at one fixed revision:
+
+1. take the lower of the two nodes' current revisions, R;
+2. page through the keyspace on both nodes at revision R (`--rev R`), 2000
+   keys per request by default;
+3. compare key, value, create revision, mod revision, version and lease ID.
+
+Because both sides are read at the same revision, a client may keep writing
+while it runs (scenario e15). Keys are passed to `etcdctl` as arguments, and
+an argument cannot carry a NUL byte or be valid if it is not UTF-8, so the
+page boundaries are moved to a key that can be passed; scenario e01 runs it
+over such keys with three keys per page.
+
+`verify --hash` is the stronger and cheaper check when both nodes are the
+same cluster: it takes a snapshot of the follow into its own data volume and
+lets `etcdutl hashkv --rev R` compute, offline, the hash that the learner
+refuses to compute online; the lead answers `endpoint hashkv --rev R`
+directly. The two numbers cover the whole history from the last compaction
+to R, not only the current values.
+
+Limits:
+
+- After a split, the two nodes are different clusters and revisions mean
+  different things. `verify` then compares keys and values only and says so.
+- `verify` holds one page per node in memory and keeps one `etcdctl` process
+  per page; its time grows linearly with the number of keys
+  ([scenarios.md](scenarios.md#e15) has the numbers up to 1,000,000 keys).
+- `--hash` needs free space for one snapshot in the follow's volume.
+- `--hash` cannot compare at exactly the revision the lead was compacted at.
+  For that one revision the lead answers with the hash it stored while
+  compacting, which covers another range than a hash computed from a
+  snapshot; the two numbers differ although the data is the same. `--hash`
+  recognises the case and says CANNOT TELL instead of DIFFERENT; after the
+  next write (the marker of `status` is enough) it compares again
+  (scenario e12).
+
+## switch
+
+`switch` makes the node it runs on the lead. It is run on the follow:
+
+```text
+intent key -> member promote (this node becomes a voter) -> move-leader to this node -> generation record
+           -> this node's state file says "lead" -> member remove (the old lead) -> the old lead's etcd stops itself
+```
+
+and then, on the other server, `rejoin --yes` brings the old lead back as the
+follow on a new directory.
+
+Why two commands on two servers instead of one: each node keeps its role in
+its own state file, and `guard` reads that file when nothing is running. A
+`switch` run on the old lead could do every step in etcd, but it could not
+write "you are the lead now" into the other server's file. That node would
+then be a lead that believes it is a follow, and `guard` lets a follow start
+without asking anybody. The first version of `switch` worked that way and was
+changed for this reason. Now the node that gains the lead role is always the
+one that records it, and it records it before the step that makes it the only
+voting member. The other mistake, a removed old lead that still believes it
+leads, is harmless: `guard` treats it with the strict rule, and etcd itself
+refuses to run a removed member.
+
+Between `member promote` and `member remove` the cluster has two voting
+members, which is the fragile configuration this tool exists to avoid. The
+window is as short as etcd allows and `switch` reports its length. If the
+command dies inside the window, `status` says TWO VOTING MEMBERS, and running
+`switch` again on the node that is to lead finishes the job (scenario e02
+ends with exactly this repair).
+
+etcd refuses membership changes for about five seconds after a member has
+connected ("etcdserver: unhealthy cluster") and while a learner is behind
+("can only promote a learner member which is in sync with leader"). `switch`
+waits for both, up to `--timeout`.
+
+### A switch that stopped half way, and the other node is gone
+
+If the cluster has two voting members and one of them is lost for good, no
+command of etcdduet 0.1.0 repairs it: `promote` refuses on a voting member.
+The remaining member's directory can be started with etcd's own
+`--force-new-cluster` (here the member is a voter, so the e00 panic does not
+apply). This was **not measured**.
+
+## What a single member with periodic snapshots would give
+
+The comparison the design must win is against the simplest thing: one etcd
+and a cron job that copies a snapshot to the other server.
+
+| | one member, snapshot every N minutes | etcdduet |
+|---|---|---|
+| Lost when server 1 dies | up to N minutes of writes | what the lead acknowledged in the last moments before it died and had not sent yet (scenarios e04, e06) |
+| Lost when the link was already down | up to N minutes | everything since the link went down (scenario e04) |
+| Work to bring it back on server 2 | copy, `etcdutl snapshot restore`, write a configuration, start | `etcdduet promote --accept-data-loss` |
+| Server 2 is of use meanwhile | no | serializable reads, snapshots, `verify` |
+
+The periodic-snapshot side of this table was not run as a scenario (planned
+as e13): its loss is the snapshot interval by construction.
+
+## What etcdduet is not
+
+- **Not a quorum.** Nothing here makes two nodes behave like three.
+- **Not automatic failover**, and not a way to get it for something else.
+  Patroni, for example, needs its etcd to stay available when one server
+  dies in order to fail PostgreSQL over. With etcdduet, losing server 1 means
+  etcd is read-only at best until a person runs `promote`; Patroni will not
+  fail over on its own in that time. Two servers do not give Patroni
+  automatic failover with this tool either.
+- **Not a way to read your writes on the follow.** The follow serves
+  serializable reads only, a moment behind the lead; linearizable reads,
+  writes, watches and leases are refused there (scenario e01).
+
+## Podman and Docker, Linux and macOS
+
+- The tool uses Podman, or Docker where there is no Podman
+  (`--runtime`, `ETCDDUET_RUNTIME`).
+- Volumes get the SELinux label option `:z` only with Podman on Linux.
+- The etcd image is distroless: there is no shell in it. Everything is done
+  by running `etcd`, `etcdctl` or `etcdutl` directly, in the node's container
+  (`exec`) or in a one-off container on the node's volume.
+- `etcdctl` treats a setting given both as an environment variable and as a
+  flag as a fatal error. The node's container carries `ETCDCTL_ENDPOINTS`,
+  `ETCDCTL_CACERT`, `ETCDCTL_CERT` and `ETCDCTL_KEY`; the tool never passes
+  the matching flags, and `etcdduet ctl -- ...` must not either.
+- Everything was developed and measured with Docker on macOS (arm64). Podman,
+  Linux, x86_64, SELinux and the Quadlet unit are not measured; the list is
+  in [scenarios.md](scenarios.md#not-measured).

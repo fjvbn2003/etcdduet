@@ -1,0 +1,27 @@
+etcdduet scenarios, 2026-12-10T21:42:45Z
+  | etcdduet 0.1.0
+  | python 3.9.6, Darwin 25.5.0 arm64
+  | runtime docker: client 29.7.2, server 29.7.2 linux/arm64
+  | image gcr.io/etcd-development/etcd:v3.7.4: id sha256:47d217be8ec4ca943954b5f4bf8029ee9bc0ffb05fbe2a44d579a1f640e03ed4, linux/arm64, 21.0 MB
+  | image digest gcr.io/etcd-development/etcd@sha256:47d217be8ec4ca943954b5f4bf8029ee9bc0ffb05fbe2a44d579a1f640e03ed4
+  | etcd in the image: etcd Version: 3.7.4; Git SHA: 2e8a5c9; Go Version: go1.26.11; Go OS/Arch: linux/arm64
+  | GNU bash, version 3.2.57(1)-release (arm64-apple-darwin25)
+  | openssl on the host (used by `etcdduet secret`): LibreSSL 3.3.6
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 6
+== e15 verify and backup with 1000000 keys
+  1000000 keys with 100-byte values written on the lead in 35675 ms; database 179654656 bytes on the lead, 179654656 on the follow
+  ok    verify, run 1: IDENTICAL: 1000002 keys at revision 10003 (keys, values, revisions and leases, 53.9 s) [54208 ms]
+  ok    verify, run 2: IDENTICAL: 1000002 keys at revision 10003 (keys, values, revisions and leases, 53.9 s) [54253 ms]
+  ok    verify, run 3: IDENTICAL: 1000002 keys at revision 10003 (keys, values, revisions and leases, 51.6 s) [51942 ms]
+  ok    verify --keys-only: IDENTICAL: 1000002 keys at revision 10003 (keys and their revisions, 49.0 s) [49396 ms]
+  ok    verify --hash (run on the follow): IDENTICAL: history hash 3247146521 at revision 10003, nothing compacted yet, on both nodes (2.6 s, of which 0.7 s to fetch the follow's database) [2913 ms]
+  ok    verify --page 20000: IDENTICAL: 1000002 keys at revision 10003 (keys, values, revisions and leases, 15.4 s) [15748 ms]
+  ok    verify while a client writes 422 keys/s: IDENTICAL: 1000889 keys at revision 10890 (keys, values, revisions and leases, 53.5 s)
+  ok    backup: revision 12537, 1002536 keys, hash 45147364, 179.9 MB, in 2328 ms: .work/e15-backup.db (179.9 MB) [2615 ms]
+  memory of the two containers, as the runtime reports it: ed-a 578.3MiB / 7.748GiB;ed-b 497.1MiB / 7.748GiB;
+  (e15 took 333 s)
+
+passed 8, failed 0, in 334 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 6
+exit 0

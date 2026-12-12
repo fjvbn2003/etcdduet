@@ -1,0 +1,199 @@
+== e00 exploration: 2026-12-10T21:48:20Z
+host: Darwin 25.5.0 arm64; runtime: docker 29.7.2
+image: gcr.io/etcd-development/etcd:v3.7.4  gcr.io/etcd-development/etcd@sha256:47d217be8ec4ca943954b5f4bf8029ee9bc0ffb05fbe2a44d579a1f640e03ed4
+  etcd Version: 3.7.4
+  Git SHA: 2e8a5c9
+  Go Version: go1.26.11
+  Go OS/Arch: linux/arm64
+containers of other projects running on this host meanwhile: 6
+
+== build: A is the only voter, B joins as a learner
+$ ctl a member add b --learner --peer-urls=http://10.112.9.12:2380
+  | Member b42c0055e9373136 added as learner to cluster a57e3c6aea83eea1
+  | 
+  | ETCD_NAME="b"
+  | ETCD_INITIAL_CLUSTER="a=http://10.112.9.11:2380,b=http://10.112.9.12:2380"
+  | ETCD_INITIAL_ADVERTISE_PEER_URLS="http://10.112.9.12:2380"
+  | ETCD_INITIAL_CLUSTER_STATE="existing"
+$ ctl a member list -w table
+  | ┌──────────────────┬─────────┬──────┬─────────────────────────┬─────────────────────────┬────────────┐
+  | │        ID        │ STATUS  │ NAME │       PEER ADDRS        │      CLIENT ADDRS       │ IS LEARNER │
+  | ├──────────────────┼─────────┼──────┼─────────────────────────┼─────────────────────────┼────────────┤
+  | │ 89c3742ff3a1c1af │ started │    a │ http://10.112.9.11:2380 │ http://10.112.9.11:2379 │      false │
+  | │ b42c0055e9373136 │ started │    b │ http://10.112.9.12:2380 │ http://10.112.9.12:2379 │       true │
+  | └──────────────────┴─────────┴──────┴─────────────────────────┴─────────────────────────┴────────────┘
+
+== data: 2000 keys, one lease with a key, then the last write before the kill
+  lease 41afa261edc1de1a granted with TTL 600
+$ ctl a put --lease=41afa261edc1de1a leased/one with-lease
+  | OK
+$ ctl a put last-before-kill yes
+  | OK
+  ed-x-a: cluster_id=11925035293222366881 member_id=9926905752954454447 leader=9926905752954454447 learner= revision=23 raft_index=29 raft_term=2 db=151552
+  ed-x-b: cluster_id=11925035293222366881 member_id=12982752194787225910 leader=9926905752954454447 learner=True revision=23 raft_index=29 raft_term=2 db=151552
+  keys on A (linearizable count): 2002
+  keys on B (serializable count): 2002
+
+== what the learner answers while its voter is alive
+$ ctl b get last-before-kill --consistency=s
+  | last-before-kill
+  | yes
+$ ctl b get last-before-kill
+  | {"level":"warn","ts":"2026-12-10T21:48:26.162466Z","logger":"etcd-client","caller":"v3/retry_interceptor.go:68","msg":"retrying of unary invoker failed","target":"etcd-endpoints://0x3978dc1e6e00/127.0.0.1:2379","peer":"Peer{Addr: '127.0.0.1:2379', LocalAddr: '127.0.0.1:46532', AuthInfo: 'insecure'}","method":"/etcdserverpb.KV/Range","attempt":0,"error":"rpc error: code = FailedPrecondition desc = etcdserver: rpc not supported for learner"}
+  | Error: etcdserver: rpc not supported for learner
+$ ctl b put x 1
+  | {"level":"warn","ts":"2026-12-10T21:48:26.212667Z","logger":"etcd-client","caller":"v3/retry_interceptor.go:68","msg":"retrying of unary invoker failed","target":"etcd-endpoints://0x65213e78ac00/127.0.0.1:2379","peer":"Peer{Addr: '127.0.0.1:2379', LocalAddr: '127.0.0.1:46542', AuthInfo: 'insecure'}","method":"/etcdserverpb.KV/Put","attempt":0,"error":"rpc error: code = FailedPrecondition desc = etcdserver: rpc not supported for learner"}
+  | Error: etcdserver: rpc not supported for learner
+$ ctl b endpoint hashkv
+  | {"level":"warn","ts":"2026-12-10T21:48:26.263428Z","logger":"etcd-client","caller":"v3/retry_interceptor.go:68","msg":"retrying of unary invoker failed","target":"etcd-endpoints://0x4cf8ac9ccc00/127.0.0.1:2379","peer":"Peer{Addr: '127.0.0.1:2379', LocalAddr: '127.0.0.1:46544', AuthInfo: 'insecure'}","method":"/etcdserverpb.Maintenance/HashKV","attempt":0,"error":"rpc error: code = FailedPrecondition desc = etcdserver: rpc not supported for learner"}
+  | Failed to get the hash of endpoint 127.0.0.1:2379 (etcdserver: rpc not supported for learner)
+  | Error: etcdserver: rpc not supported for learner
+$ ctl b lease grant 10
+  | {"level":"warn","ts":"2026-12-10T21:48:26.307022Z","logger":"etcd-client","caller":"v3/retry_interceptor.go:68","msg":"retrying of unary invoker failed","target":"etcd-endpoints://0x50aa3411ec00/127.0.0.1:2379","peer":"Peer{Addr: '127.0.0.1:2379', LocalAddr: '127.0.0.1:46550', AuthInfo: 'insecure'}","method":"/etcdserverpb.Lease/LeaseGrant","attempt":0,"error":"rpc error: code = FailedPrecondition desc = etcdserver: rpc not supported for learner"}
+  | Error: failed to grant lease (etcdserver: rpc not supported for learner)
+$ ctl b snapshot save /bak/alive.db
+  | {"level":"info","ts":"2026-12-10T21:48:26.352643Z","caller":"snapshot/v3_snapshot.go:83","msg":"created temporary db file","path":"/bak/alive.db.part"}
+  | {"level":"info","ts":"2026-12-10T21:48:26.354269Z","logger":"client","caller":"v3/maintenance.go:236","msg":"opened snapshot stream; downloading"}
+  | {"level":"info","ts":"2026-12-10T21:48:26.355776Z","caller":"snapshot/v3_snapshot.go:96","msg":"fetching snapshot","endpoint":"127.0.0.1:2379"}
+  | {"level":"info","ts":"2026-12-10T21:48:26.356982Z","logger":"client","caller":"v3/maintenance.go:302","msg":"completed snapshot read; closing"}
+  | {"level":"info","ts":"2026-12-10T21:48:26.357875Z","caller":"snapshot/v3_snapshot.go:111","msg":"fetched snapshot","endpoint":"127.0.0.1:2379","size":"152 kB","took":"5.187042ms","etcd-version":"3.7.0"}
+  | {"level":"info","ts":"2026-12-10T21:48:26.357931Z","caller":"snapshot/v3_snapshot.go:121","msg":"saved","path":"/bak/alive.db"}
+  | Snapshot saved at /bak/alive.db
+  | Server version 3.7.0
+
+== the voter is killed (SIGKILL)
+  ed-x-b: cluster_id=11925035293222366881 member_id=12982752194787225910 leader=9926905752954454447 learner=True revision=23 raft_index=29 raft_term=2 db=151552
+$ ctl b get last-before-kill --consistency=s
+  | last-before-kill
+  | yes
+$ ctl b member list
+  | {"level":"warn","ts":"2026-12-10T21:48:30.259211Z","logger":"etcd-client","caller":"v3/retry_interceptor.go:68","msg":"retrying of unary invoker failed","target":"etcd-endpoints://0x4cdb2a2dcc00/127.0.0.1:2379","peer":"Peer{Addr: '127.0.0.1:2379', LocalAddr: '127.0.0.1:35792', AuthInfo: 'insecure'}","method":"/etcdserverpb.Cluster/MemberList","attempt":0,"error":"rpc error: code = FailedPrecondition desc = etcdserver: rpc not supported for learner"}
+  | Error: etcdserver: rpc not supported for learner
+$ ctl b snapshot save /bak/orphan.db
+  | {"level":"info","ts":"2026-12-10T21:48:30.351374Z","caller":"snapshot/v3_snapshot.go:83","msg":"created temporary db file","path":"/bak/orphan.db.part"}
+  | {"level":"info","ts":"2026-12-10T21:48:30.353063Z","logger":"client","caller":"v3/maintenance.go:236","msg":"opened snapshot stream; downloading"}
+  | {"level":"info","ts":"2026-12-10T21:48:30.354849Z","caller":"snapshot/v3_snapshot.go:96","msg":"fetching snapshot","endpoint":"127.0.0.1:2379"}
+  | {"level":"info","ts":"2026-12-10T21:48:30.356047Z","logger":"client","caller":"v3/maintenance.go:302","msg":"completed snapshot read; closing"}
+  | {"level":"info","ts":"2026-12-10T21:48:30.357503Z","caller":"snapshot/v3_snapshot.go:111","msg":"fetched snapshot","endpoint":"127.0.0.1:2379","size":"152 kB","took":"5.847542ms","etcd-version":"3.7.0"}
+  | {"level":"info","ts":"2026-12-10T21:48:30.357560Z","caller":"snapshot/v3_snapshot.go:121","msg":"saved","path":"/bak/orphan.db"}
+  | Snapshot saved at /bak/orphan.db
+  | Server version 3.7.0
+  snapshot save on the orphaned learner: exit 0, 98 ms
+$ docker run --rm --name ed-x-tool -v ed-x-bak:/bak gcr.io/etcd-development/etcd:v3.7.4 etcdutl snapshot status /bak/orphan.db -w json
+  | {"hash":141557212,"revision":23,"totalKey":2002,"totalSize":151552,"version":"3.7.0"}
+
+== P2b first (it only reads): restore from the stopped learner's member/snap/db
+$ docker run --rm --name ed-x-tool -v ed-x-b-data:/etcd-data gcr.io/etcd-development/etcd:v3.7.4 etcdutl snapshot restore /etcd-data/gen-1/member/snap/db --skip-hash-check --data-dir /etcd-data/gen-p2b --name b --initial-cluster b=http://10.112.9.13:2380 --initial-advertise-peer-urls http://10.112.9.13:2380 --initial-cluster-token ed-e00-p2b
+  | 2026-12-10T21:48:31Z	info	snapshot/v3_snapshot.go:306	restoring snapshot	{"path": "/etcd-data/gen-1/member/snap/db", "wal-dir": "/etcd-data/gen-p2b/member/wal", "data-dir": "/etcd-data/gen-p2b", "snap-dir": "/etcd-data/gen-p2b/member/snap", "initial-memory-map-size": 10737418240}
+  | 2026-12-10T21:48:31Z	info	bbolt	backend/backend.go:213	Opening db file (/etcd-data/gen-p2b/member/snap/db) with mode -rw------- and with options: {Timeout: 0s, NoGrowSync: false, NoFreelistSync: true, PreLoadFreelist: false, FreelistType: , ReadOnly: false, MmapFlags: 8000, InitialMmapSize: 10737418240, PageSize: 0, MaxSize: 0, NoSync: false, OpenFile: 0x0, Mlock: false, Logger: 0x6f9a34e84088, NoStatistics: false}
+  | 2026-12-10T21:48:31Z	info	bbolt	bbolt@v1.5.0/db.go:327	Opening bbolt db (/etcd-data/gen-p2b/member/snap/db) successfully
+  | 2026-12-10T21:48:31Z	info	schema/membership.go:125	Trimming membership information from the backend...
+  | 2026-12-10T21:48:31Z	info	bbolt	backend/backend.go:213	Opening db file (/etcd-data/gen-p2b/member/snap/db) with mode -rw------- and with options: {Timeout: 0s, NoGrowSync: false, NoFreelistSync: true, PreLoadFreelist: false, FreelistType: , ReadOnly: false, MmapFlags: 8000, InitialMmapSize: 10737418240, PageSize: 0, MaxSize: 0, NoSync: false, OpenFile: 0x0, Mlock: false, Logger: 0x6f9a34e84118, NoStatistics: false}
+  | 2026-12-10T21:48:31Z	info	bbolt	bbolt@v1.5.0/db.go:327	Opening bbolt db (/etcd-data/gen-p2b/member/snap/db) successfully
+  | 2026-12-10T21:48:31Z	info	membership/cluster.go:408	added member	{"cluster-id": "b2b47eb7b6d1af13", "local-member-id": "0", "added-peer-id": "4890cb188ba293e3", "added-peer-peer-urls": ["http://10.112.9.13:2380"], "added-peer-is-learner": false}
+  | 2026-12-10T21:48:31Z	info	bbolt	backend/backend.go:213	Opening db file (/etcd-data/gen-p2b/member/snap/db) with mode -rw------- and with options: {Timeout: 0s, NoGrowSync: false, NoFreelistSync: true, PreLoadFreelist: false, FreelistType: , ReadOnly: false, MmapFlags: 8000, InitialMmapSize: 10737418240, PageSize: 0, MaxSize: 0, NoSync: false, OpenFile: 0x0, Mlock: false, Logger: 0x6f9a34e84238, NoStatistics: false}
+  | 2026-12-10T21:48:31Z	info	bbolt	bbolt@v1.5.0/db.go:327	Opening bbolt db (/etcd-data/gen-p2b/member/snap/db) successfully
+  | 2026-12-10T21:48:31Z	info	snapshot/v3_snapshot.go:334	restored snapshot	{"path": "/etcd-data/gen-1/member/snap/db", "wal-dir": "/etcd-data/gen-p2b/member/wal", "data-dir": "/etcd-data/gen-p2b", "snap-dir": "/etcd-data/gen-p2b/member/snap", "initial-memory-map-size": 10737418240}
+  restore: exit 0, 419 ms
+  P2b member answered 1190 ms after `run`
+  ed-x-p2b: cluster_id=12877056562070400787 member_id=5228902473659487203 leader=5228902473659487203 learner= revision=23 raft_index=3 raft_term=2 db=151552
+$ docker exec ed-x-p2b etcdctl member list -w table
+  | ┌──────────────────┬─────────┬──────┬─────────────────────────┬─────────────────────────┬────────────┐
+  | │        ID        │ STATUS  │ NAME │       PEER ADDRS        │      CLIENT ADDRS       │ IS LEARNER │
+  | ├──────────────────┼─────────┼──────┼─────────────────────────┼─────────────────────────┼────────────┤
+  | │ 4890cb188ba293e3 │ started │    b │ http://10.112.9.13:2380 │ http://10.112.9.13:2379 │      false │
+  | └──────────────────┴─────────┴──────┴─────────────────────────┴─────────────────────────┴────────────┘
+$ docker exec ed-x-p2b etcdctl get last-before-kill
+  | last-before-kill
+  | yes
+  keys: 2002
+$ docker exec ed-x-p2b etcdctl lease list
+  | found 1 leases
+  | 41afa261edc1de1a
+$ docker exec ed-x-p2b etcdctl lease timetolive 41afa261edc1de1a --keys
+  | lease 41afa261edc1de1a granted with TTL(600s), remaining(600s), attached keys([leased/one])
+$ docker exec ed-x-p2b etcdctl put after-p2b 1
+  | OK
+
+== P2a: restore from the snapshot the orphaned learner served, with --bump-revision
+$ docker run --rm --name ed-x-tool -v ed-x-b-data:/etcd-data -v ed-x-bak:/bak gcr.io/etcd-development/etcd:v3.7.4 etcdutl snapshot restore /bak/orphan.db --bump-revision 1000000 --mark-compacted --data-dir /etcd-data/gen-p2a --name b --initial-cluster b=http://10.112.9.13:2380 --initial-advertise-peer-urls http://10.112.9.13:2380 --initial-cluster-token ed-e00-p2a
+  | 2026-12-10T21:48:34Z	info	snapshot/v3_snapshot.go:306	restoring snapshot	{"path": "/bak/orphan.db", "wal-dir": "/etcd-data/gen-p2a/member/wal", "data-dir": "/etcd-data/gen-p2a", "snap-dir": "/etcd-data/gen-p2a/member/snap", "initial-memory-map-size": 10737418240}
+  | 2026-12-10T21:48:34Z	info	bbolt	backend/backend.go:213	Opening db file (/etcd-data/gen-p2a/member/snap/db) with mode -rw------- and with options: {Timeout: 0s, NoGrowSync: false, NoFreelistSync: true, PreLoadFreelist: false, FreelistType: , ReadOnly: false, MmapFlags: 8000, InitialMmapSize: 10737418240, PageSize: 0, MaxSize: 0, NoSync: false, OpenFile: 0x0, Mlock: false, Logger: 0x58a411202138, NoStatistics: false}
+  | 2026-12-10T21:48:34Z	info	bbolt	bbolt@v1.5.0/db.go:327	Opening bbolt db (/etcd-data/gen-p2a/member/snap/db) successfully
+  | 2026-12-10T21:48:34Z	info	schema/membership.go:125	Trimming membership information from the backend...
+  | 2026-12-10T21:48:34Z	info	bbolt	backend/backend.go:213	Opening db file (/etcd-data/gen-p2a/member/snap/db) with mode -rw------- and with options: {Timeout: 0s, NoGrowSync: false, NoFreelistSync: true, PreLoadFreelist: false, FreelistType: , ReadOnly: false, MmapFlags: 8000, InitialMmapSize: 10737418240, PageSize: 0, MaxSize: 0, NoSync: false, OpenFile: 0x0, Mlock: false, Logger: 0x58a411582050, NoStatistics: false}
+  | 2026-12-10T21:48:34Z	info	bbolt	bbolt@v1.5.0/db.go:327	Opening bbolt db (/etcd-data/gen-p2a/member/snap/db) successfully
+  | 2026-12-10T21:48:34Z	info	snapshot/v3_snapshot.go:397	bumping latest revision	{"latest-revision": 23, "bump-amount": 1000000, "new-latest-revision": 1000023}
+  | 2026-12-10T21:48:34Z	info	snapshot/v3_snapshot.go:414	marking revision compacted	{"revision": 1000023}
+  | 2026-12-10T21:48:34Z	info	bbolt	backend/backend.go:213	Opening db file (/etcd-data/gen-p2a/member/snap/db) with mode -rw------- and with options: {Timeout: 0s, NoGrowSync: false, NoFreelistSync: true, PreLoadFreelist: false, FreelistType: , ReadOnly: false, MmapFlags: 8000, InitialMmapSize: 10737418240, PageSize: 0, MaxSize: 0, NoSync: false, OpenFile: 0x0, Mlock: false, Logger: 0x58a4115820a8, NoStatistics: false}
+  | 2026-12-10T21:48:34Z	info	bbolt	bbolt@v1.5.0/db.go:327	Opening bbolt db (/etcd-data/gen-p2a/member/snap/db) successfully
+  | 2026-12-10T21:48:34Z	info	membership/cluster.go:408	added member	{"cluster-id": "c338e4303f5ef730", "local-member-id": "0", "added-peer-id": "9eea2e3a062dcb2e", "added-peer-peer-urls": ["http://10.112.9.13:2380"], "added-peer-is-learner": false}
+  | 2026-12-10T21:48:34Z	info	bbolt	backend/backend.go:213	Opening db file (/etcd-data/gen-p2a/member/snap/db) with mode -rw------- and with options: {Timeout: 0s, NoGrowSync: false, NoFreelistSync: true, PreLoadFreelist: false, FreelistType: , ReadOnly: false, MmapFlags: 8000, InitialMmapSize: 10737418240, PageSize: 0, MaxSize: 0, NoSync: false, OpenFile: 0x0, Mlock: false, Logger: 0x58a4112021d8, NoStatistics: false}
+  | 2026-12-10T21:48:34Z	info	bbolt	bbolt@v1.5.0/db.go:327	Opening bbolt db (/etcd-data/gen-p2a/member/snap/db) successfully
+  | 2026-12-10T21:48:34Z	info	snapshot/v3_snapshot.go:334	restored snapshot	{"path": "/bak/orphan.db", "wal-dir": "/etcd-data/gen-p2a/member/wal", "data-dir": "/etcd-data/gen-p2a", "snap-dir": "/etcd-data/gen-p2a/member/snap", "initial-memory-map-size": 10737418240}
+  restore: exit 0, 320 ms
+  ed-x-p2a: cluster_id=14067244331964495664 member_id=11451015829289552686 leader=11451015829289552686 learner= revision=1000023 raft_index=3 raft_term=2 db=151552
+$ docker exec ed-x-p2a etcdctl get last-before-kill -w json
+  | {"header":{"cluster_id":14067244331964495664,"member_id":11451015829289552686,"revision":1000023,"raft_term":2},"kvs":[{"key":"bGFzdC1iZWZvcmUta2lsbA==","create_revision":23,"mod_revision":23,"version":1,"value":"eWVz"}],"count":1}
+$ docker exec ed-x-p2a etcdctl lease timetolive 41afa261edc1de1a --keys
+  | lease 41afa261edc1de1a granted with TTL(600s), remaining(600s), attached keys([leased/one])
+$ docker exec ed-x-p2a etcdctl put after-p2a 1
+  | OK
+
+== P1: the learner's own data directory with --force-new-cluster
+  the member did not answer within 30 s
+  -- log lines of the --force-new-cluster start (warnings, errors, membership)
+  | {"level":"warn","ts":"2026-12-10T21:48:36.058139Z","caller":"embed/config.go:956","msg":"Running http and grpc server on single port. This is not recommended for production."}
+  | {"level":"info","ts":"2026-12-10T21:48:36.058512Z","caller":"etcdmain/etcd.go:63","msg":"Running: ","args":["etcd","--name","b","--data-dir","/etcd-data/gen-1","--listen-peer-urls","http://0.0.0.0:2380","--listen-client-urls","http://0.0.0.0:2379","--initial-cluster-token","ed-e00","--advertise-client-urls","http://10.112.9.12:2379","--initial-advertise-peer-urls","http://10.112.9.12:2380","--init
+  | {"level":"warn","ts":"2026-12-10T21:48:36.058577Z","caller":"embed/config.go:956","msg":"Running http and grpc server on single port. This is not recommended for production."}
+  | {"level":"info","ts":"2026-12-10T21:48:36.061066Z","caller":"embed/etcd.go:321","msg":"starting an etcd server","etcd-version":"3.7.4","git-sha":"2e8a5c9","go-version":"go1.26.11","go-os":"linux","go-arch":"arm64","max-cpu-set":10,"max-cpu-available":10,"member-initialized":true,"name":"b","data-dir":"/etcd-data/gen-1","wal-dir":"","wal-dir-dedicated":"","member-dir":"/etcd-data/gen-1/member","for
+  | {"level":"info","ts":"2026-12-10T21:48:36.063437Z","caller":"membership/cluster.go:286","msg":"recovered/added member from store","cluster-id":"a57e3c6aea83eea1","local-member-id":"b42c0055e9373136","recovered-remote-peer-id":"89c3742ff3a1c1af","recovered-remote-peer-urls":["http://10.112.9.11:2380"],"recovered-remote-peer-is-learner":false}
+  | {"level":"info","ts":"2026-12-10T21:48:36.063442Z","caller":"membership/cluster.go:286","msg":"recovered/added member from store","cluster-id":"a57e3c6aea83eea1","local-member-id":"b42c0055e9373136","recovered-remote-peer-id":"b42c0055e9373136","recovered-remote-peer-urls":["http://10.112.9.12:2380"],"recovered-remote-peer-is-learner":true}
+  | {"level":"info","ts":"2026-12-10T21:48:36.063502Z","caller":"etcdserver/bootstrap.go:121","msg":"Constructed a new raft snapshot from v3 state","index":0,"term":0,"confState":"voters:9926905752954454447  learners:12982752194787225910"}
+  | {"level":"info","ts":"2026-12-10T21:48:36.063554Z","logger":"raft","caller":"v3@v3.7.0/raft.go:1985","msg":"b42c0055e9373136 switched to configuration voters=(89c3742ff3a1c1af) learners=(b42c0055e9373136)"}
+  | {"level":"warn","ts":"2026-12-10T21:48:36.064532Z","caller":"auth/store.go:1137","msg":"simple token is not cryptographically signed"}
+  | {"level":"info","ts":"2026-12-10T21:48:36.068667Z","caller":"membership/cluster.go:417","msg":"ignore already added member","cluster-id":"a57e3c6aea83eea1","local-member-id":"b42c0055e9373136","added-peer-id":"89c3742ff3a1c1af","added-peer-peer-urls":["http://10.112.9.11:2380"],"added-peer-is-learner":false}
+  | {"level":"info","ts":"2026-12-10T21:48:36.069717Z","caller":"membership/cluster.go:417","msg":"ignore already added member","cluster-id":"a57e3c6aea83eea1","local-member-id":"b42c0055e9373136","added-peer-id":"b42c0055e9373136","added-peer-peer-urls":["http://10.112.9.12:2380"],"added-peer-is-learner":true}
+  | panic: removed all voters
+  container state: exited exit=2
+  | panic: removed all voters
+  | 
+  | goroutine 150 [running]:
+  | go.etcd.io/raft/v3.(*raft).applyConfChange(0x4c77f5f31380, 0x4c77f669f320)
+  | 	go.etcd.io/raft/v3@v3.7.0/raft.go:1967 +0x248
+  | go.etcd.io/raft/v3.(*node).run(0x4c77f61afa40)
+  | 	go.etcd.io/raft/v3@v3.7.0/node.go:402 +0x718
+  | created by go.etcd.io/raft/v3.RestartNode in goroutine 1
+  | 	go.etcd.io/raft/v3@v3.7.0/node.go:287 +0x1c4
+
+== after the failed --force-new-cluster: is the learner's directory still usable?
+  started as a learner again, it answers no client in 12 s (container: running); its voter is dead, and
+  a learner that starts without its voter never opens for clients:
+  | "msg":"failed to publish local member to cluster through raft","local-member-id":"b42c0055e9373136","local-member-attributes":"{Name:b ClientURLs:[http://10.112.9.12:2379]
+  -- the same restore as P2b, from that directory, after the panic
+$ docker run --rm --name ed-x-tool -v ed-x-b-data:/etcd-data gcr.io/etcd-development/etcd:v3.7.4 etcdutl snapshot restore /etcd-data/gen-1/member/snap/db --skip-hash-check --data-dir /etcd-data/gen-after-p1 --name b --initial-cluster b=http://10.112.9.13:2380 --initial-advertise-peer-urls http://10.112.9.13:2380 --initial-cluster-token ed-e00-after-p1
+  | 2026-12-10T21:49:19Z	info	snapshot/v3_snapshot.go:306	restoring snapshot	{"path": "/etcd-data/gen-1/member/snap/db", "wal-dir": "/etcd-data/gen-after-p1/member/wal", "data-dir": "/etcd-data/gen-after-p1", "snap-dir": "/etcd-data/gen-after-p1/member/snap", "initial-memory-map-size": 10737418240}
+  | 2026-12-10T21:49:20Z	info	bbolt	backend/backend.go:213	Opening db file (/etcd-data/gen-after-p1/member/snap/db) with mode -rw------- and with options: {Timeout: 0s, NoGrowSync: false, NoFreelistSync: true, PreLoadFreelist: false, FreelistType: , ReadOnly: false, MmapFlags: 8000, InitialMmapSize: 10737418240, PageSize: 0, MaxSize: 0, NoSync: false, OpenFile: 0x0, Mlock: false, Logger: 0x5ab12a5020d8, NoStatistics: false}
+  | 2026-12-10T21:49:20Z	info	bbolt	bbolt@v1.5.0/db.go:327	Opening bbolt db (/etcd-data/gen-after-p1/member/snap/db) successfully
+  | 2026-12-10T21:49:20Z	info	schema/membership.go:125	Trimming membership information from the backend...
+  | 2026-12-10T21:49:20Z	info	bbolt	backend/backend.go:213	Opening db file (/etcd-data/gen-after-p1/member/snap/db) with mode -rw------- and with options: {Timeout: 0s, NoGrowSync: false, NoFreelistSync: true, PreLoadFreelist: false, FreelistType: , ReadOnly: false, MmapFlags: 8000, InitialMmapSize: 10737418240, PageSize: 0, MaxSize: 0, NoSync: false, OpenFile: 0x0, Mlock: false, Logger: 0x5ab12a502120, NoStatistics: false}
+  | 2026-12-10T21:49:20Z	info	bbolt	bbolt@v1.5.0/db.go:327	Opening bbolt db (/etcd-data/gen-after-p1/member/snap/db) successfully
+  | 2026-12-10T21:49:20Z	info	membership/cluster.go:408	added member	{"cluster-id": "91cbb8c52895fb47", "local-member-id": "0", "added-peer-id": "b9b4ee18b552e6fd", "added-peer-peer-urls": ["http://10.112.9.13:2380"], "added-peer-is-learner": false}
+  | 2026-12-10T21:49:20Z	info	bbolt	backend/backend.go:213	Opening db file (/etcd-data/gen-after-p1/member/snap/db) with mode -rw------- and with options: {Timeout: 0s, NoGrowSync: false, NoFreelistSync: true, PreLoadFreelist: false, FreelistType: , ReadOnly: false, MmapFlags: 8000, InitialMmapSize: 10737418240, PageSize: 0, MaxSize: 0, NoSync: false, OpenFile: 0x0, Mlock: false, Logger: 0x5ab12a48e198, NoStatistics: false}
+  | 2026-12-10T21:49:20Z	info	bbolt	bbolt@v1.5.0/db.go:327	Opening bbolt db (/etcd-data/gen-after-p1/member/snap/db) successfully
+  | 2026-12-10T21:49:20Z	info	snapshot/v3_snapshot.go:334	restored snapshot	{"path": "/etcd-data/gen-1/member/snap/db", "wal-dir": "/etcd-data/gen-after-p1/member/wal", "data-dir": "/etcd-data/gen-after-p1", "snap-dir": "/etcd-data/gen-after-p1/member/snap", "initial-memory-map-size": 10737418240}
+  restore: exit 0
+  ed-x-p1: cluster_id=10505693712700799815 member_id=13381582182713321213 leader=13381582182713321213 learner= revision=23 raft_index=3 raft_term=2 db=151552
+$ docker exec ed-x-p1 etcdctl get last-before-kill
+  | last-before-kill
+  | yes
+  keys: 2002
+
+== a member started with --initial-cluster-state existing on an empty directory (a wiped lead)
+  container state: exited exit=1
+  | {"level":"warn","ts":"2026-12-10T21:49:21.965309Z","caller":"embed/config.go:956","msg":"Running http and grpc server on single port. This is not recommended for production."}
+  | {"level":"error","ts":"2026-12-10T21:49:21.971725Z","caller":"etcdserver/server.go:298","msg":"bootstrap failed","error":"cannot fetch cluster info from peer urls: could not retrieve cluster information from the given URLs","stacktrace":"go.etcd.io/etcd/server/v3/etcdserver.NewServer\n\tgo.etcd.io/e
+  | {"level":"fatal","ts":"2026-12-10T21:49:21.971872Z","caller":"etcdmain/etcd.go:157","msg":"discovery failed","error":"cannot fetch cluster info from peer urls: could not retrieve cluster information from the given URLs","stacktrace":"go.etcd.io/etcd/server/v3/etcdmain.startEtcdOrProxyV2\n\tgo.etcd.i
+
+== done, everything named ed-x-* removed
+exit 0
