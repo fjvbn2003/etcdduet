@@ -13,9 +13,11 @@ image digest and the etcd version.
 | [`0.1.0-arm64-docker-run2.log`](0.1.0-arm64-docker-run2.log) | All 18 scenarios again, right after run 1, same code | 2026-12-10 21:26 | 143 passed, 0 failed, 983 s |
 | [`0.1.0-arm64-docker-e15-1m.log`](0.1.0-arm64-docker-e15-1m.log) | Scenario e15 with 1,000,000 keys (`E15_KEYS=1000000 test/scenarios.sh e15`) | 2026-12-10 21:42 | 8 passed, 0 failed, 334 s |
 | [`0.1.0-arm64-docker-e00.log`](0.1.0-arm64-docker-e00.log) | The exploration that settled how `promote` works (`make explore`): plain etcd, no TLS, no checks | 2026-12-10 21:48 | the findings are in [docs/scenarios.md](../../docs/scenarios.md#e00) |
+| [`0.1.0-x86_64-ci-docker.log`](0.1.0-x86_64-ci-docker.log) | All 18 scenarios in CI (GitHub Actions run [49226887280](https://github.com/fjvbn2003/etcdduet/actions/runs/49226887280), commit e07b5c3): ubuntu-24.04 x86_64 runner, Docker 28.0.4. Cut from the job's log, the runner's timestamps removed; the first line says so | 2026-12-14 06:25 | 143 passed, 0 failed, 993 s |
+| [`0.1.0-x86_64-ci-podman.log`](0.1.0-x86_64-ci-podman.log) | The same run, the Podman job: Podman 4.9.3 as the runner's unprivileged user | 2026-12-14 06:25 | 143 passed, 0 failed, 1057 s |
 | [`0.1.0-arm64-docker-run0-bridge-link.log`](0.1.0-arm64-docker-run0-bridge-link.log) | All 18 scenarios on the rig as it was before its link network was made internal. Same tool, same scenarios. Kept as the example of the rig's safeguard: three scenarios were repeated | 2026-12-10 20:28 | 143 passed, 0 failed, 1135 s; e08, e10 and e11 repeated |
 
-All of them: etcdduet 0.1.0, etcd 3.7.4
+All of them except the two CI files: etcdduet 0.1.0, etcd 3.7.4
 (`gcr.io/etcd-development/etcd@sha256:47d217be8ec4ca943954b5f4bf8029ee9bc0ffb05fbe2a44d579a1f640e03ed4`),
 Docker 29.7.2 on macOS (Darwin 25.5.0, arm64), both nodes as containers on
 that one host.
@@ -36,8 +38,9 @@ that one host.
 
 ## What is not here
 
-Runs on Linux, with Podman, on x86_64, with SELinux, under systemd, between
-two real servers, or with another etcd version. None was made. See
+Runs with SELinux, under systemd, between two real servers, with rootful
+Podman, or with another etcd version, and Linux or x86_64 outside the CI
+runners. None was made. See
 [Not measured](../../docs/scenarios.md#not-measured).
 
 ## Adding a result

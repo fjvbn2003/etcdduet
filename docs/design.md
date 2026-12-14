@@ -401,6 +401,7 @@ as e13): its loss is the snapshot interval by construction.
   flag as a fatal error. The node's container carries `ETCDCTL_ENDPOINTS`,
   `ETCDCTL_CACERT`, `ETCDCTL_CERT` and `ETCDCTL_KEY`; the tool never passes
   the matching flags, and `etcdduet ctl -- ...` must not either.
-- Everything was developed and measured with Docker on macOS (arm64). Podman,
-  Linux, x86_64, SELinux and the Quadlet unit are not measured; the list is
-  in [scenarios.md](scenarios.md#not-measured).
+- Everything was developed and measured with Docker on macOS (arm64). The
+  CI runs the scenarios on x86_64 Linux with Docker and with rootless Podman
+  4.9.3, and they pass there; SELinux, rootful Podman and the Quadlet unit
+  are not measured. The list is in [scenarios.md](scenarios.md#not-measured).

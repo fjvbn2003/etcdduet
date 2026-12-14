@@ -129,8 +129,14 @@ these. Docker passed all 143 checks; Podman failed 3; ShellCheck warned.
 - The exploration e00 and scenario e15 with 1,000,000 keys were run
   separately; their logs are in the same directory.
 
+- CI, after the fixes above (2026-12-14): the same 18 scenarios on GitHub's
+  ubuntu-24.04 x86_64 runners, 143 of 143 passed with Docker 28.0.4 (993 s)
+  and with Podman 4.9.3 as the runner's unprivileged user (1057 s); lint
+  with ShellCheck passed. Logs: `test/results/0.1.0-x86_64-ci-*.log`.
+
 ### Not measured
 
-Linux, Podman, x86_64, SELinux, the Quadlet unit under systemd, two real
-hosts, etcd versions other than 3.7.4, `shellcheck`, the CI workflow. See
+Linux and x86_64 outside the CI runners, rootful Podman, SELinux, the
+Quadlet unit under systemd, two real hosts, etcd versions other than 3.7.4.
+See
 [docs/scenarios.md](docs/scenarios.md#not-measured).

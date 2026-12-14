@@ -61,8 +61,10 @@ It is one Python file (standard library only) that
 
 Status: experimental (0.1.0). Measured with etcd 3.7.4 on one host: Docker
 29.7.2 on macOS (arm64, Docker Desktop), with the two nodes as containers on
-that one machine. It has not been measured on Linux, with Podman, on x86_64,
-with SELinux, under systemd, or between two real servers
+that one machine. The CI runs the same 18 scenarios on GitHub's x86_64 Linux
+runners (ubuntu-24.04) with Docker 28.0.4 and with Podman 4.9.3 as the
+runner's unprivileged user: 143 of 143 checks passed with each (run [49226887280](https://github.com/fjvbn2003/etcdduet/actions/runs/49226887280)). It has
+not been measured with SELinux, under systemd, or between two real servers
 ([what was measured and what was not](docs/scenarios.md#not-measured)).
 Released under the [MIT No Attribution](LICENSE) license.
 
@@ -216,7 +218,8 @@ The logs, with these facts in their headers, are in
 
 ## Not measured
 
-- Linux hosts, Podman (rootless or not), x86_64, SELinux volume labels.
+- Linux and x86_64 outside the CI runners, rootful Podman, SELinux volume
+  labels.
 - The Quadlet unit and `guard` as `ExecStartPre` under systemd. Only
   `quadlet --dry-run` was run.
 - Two real servers, a real network, real disks. All timings are from one
@@ -224,7 +227,6 @@ The logs, with these facts in their headers, are in
 - etcd 3.6 and 3.5. The image tag is an option (`--image`), nothing else was
   tried.
 - Replacing certificates, restoring a `backup` into a pair, upgrading etcd.
-- The CI workflow and `shellcheck`.
 
 The full list, with what would be needed to measure each item, is in
 [docs/scenarios.md](docs/scenarios.md#not-measured).
