@@ -996,7 +996,7 @@ The design draft was written before anything was run. What changed:
 | e13: one member and periodic snapshots as a control | Not run | The comparison in the design notes is by construction, and says so |
 | e16: three ways of peer TLS | One way measured (certificates of one CA, `allowed-cn`) | The others are in [Not measured](#not-measured) |
 | e17: the Quadlet unit under systemd, rootless Podman | Not run: no Linux host and no Podman | Only `quadlet --dry-run` |
-| e18: everything again on arm64 Docker | This is that run; there is no x86_64 or Podman run to compare it with | |
+| e18: everything again on arm64 Docker | This is that run. The CI runs on x86_64 with Docker and Podman pass the same checks; their timings are not compared here | |
 | e00 also on etcd 3.6.17 | Not run: only the 3.7.4 image was available | |
 
 <a id="upstream"></a>
@@ -1039,9 +1039,8 @@ needs a check against the current source and the issue tracker first.
 
 | What | Why not | What it needs |
 |---|---|---|
-| Linux hosts | Only a macOS laptop was available | Any Linux machine with Python 3.6+, `openssl`, and Podman or Docker: `make test` |
-| Podman, rootless or not | Not installed on the test host | The same. Open points: whether rootless Podman changes the source address of peer traffic, the volume option `:z`, the log driver's limits, ownership of a host data directory |
-| x86_64 | The approved image was arm64, the host is arm64 | An x86_64 host or VM, and the amd64 variant of the same image tag |
+| Linux and x86_64 outside CI | Only a macOS laptop was available. The CI runs every scenario on GitHub's ubuntu-24.04 x86_64 runners with Docker 28.0.4 and with Podman 4.9.3 as the runner's unprivileged user; 143 of 143 passed with each ([`0.1.0-x86_64-ci-docker.log`](../test/results/0.1.0-x86_64-ci-docker.log), [`0.1.0-x86_64-ci-podman.log`](../test/results/0.1.0-x86_64-ci-podman.log)). The numbers on this page are from the Mac | Your own Linux host: `make test` |
+| Rootful Podman | Only the CI runner's unprivileged user ran Podman | The same, as root. Open points: the volume option `:z`, the log driver's limits, ownership of a host data directory |
 | SELinux | macOS | A host with SELinux enforcing; the tool adds `:z` to host directories with Podman on Linux, which was never executed |
 | The Quadlet unit, `guard` as `ExecStartPre`, `settle` as `ExecStartPost` (planned as e17) | No systemd, no Podman | A Linux host with Podman 4.4 or later; run e01 to e09 with the unit instead of `up` |
 | Two real servers | One machine | Real latency changes e04's "nothing missing on a healthy link" first of all |
@@ -1056,7 +1055,5 @@ needs a check against the current source and the issue tracker first.
 | An etcd upgrade of a pair | One image | Two image tags |
 | A pair left with two voters after one of them is lost for good | The repair (`--force-new-cluster` on a voter) is etcd's own and was not run | |
 | A database larger than about 180 MB, long compaction histories, quota alarms | The largest run is 1,000,000 small keys | |
-| `shellcheck` on the scripts | Not installed on the test host | `make lint` where it is |
-| The CI workflow | The repository has not been published, so it never ran | |
 | A run on a host with nothing else running | Three to seven containers of other projects ran on the host during every run | The same commands on an idle machine |
 | Why Docker Desktop cut a published port when another network was taken off the container | Worked around in the rig, not understood | |

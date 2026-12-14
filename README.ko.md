@@ -58,7 +58,9 @@ etcdduet 은 파이썬 파일 하나(표준 라이브러리만 사용)이고, �
 
 상태: 실험 단계(0.1.0)입니다. etcd 3.7.4 로, 장비 한 대에서 실측했습니다. macOS
 (arm64, Docker Desktop)의 Docker 29.7.2 이고, 두 노드는 그 한 대 위의 컨테이너
-둘입니다. Linux, Podman, x86_64, SELinux, systemd, 실제 서버 두 대 사이에서는
+둘입니다. CI 는 같은 시나리오 18개를 GitHub 의 x86_64 Linux 러너(ubuntu-24.04)에서
+Docker 28.0.4 와, 러너의 일반 사용자로 돌린 Podman 4.9.3 으로 돌립니다. 둘 다 검사
+143개를 모두 통과했습니다(run [49226887280](https://github.com/fjvbn2003/etcdduet/actions/runs/49226887280)). SELinux, systemd, 실제 서버 두 대 사이에서는
 실측하지 않았습니다([무엇을 실측했고 무엇을 못 했는지](docs/scenarios.md#not-measured)).
 라이선스는 [MIT No Attribution](LICENSE) 입니다.
 
@@ -208,7 +210,7 @@ etcdduet-bundle.tar` 로 묶고 서버에서 `etcdduet load --in etcdduet-bundle
 
 ## 미실측
 
-- Linux 호스트, Podman(rootless 든 아니든), x86_64, SELinux 볼륨 라벨.
+- CI 러너 밖의 Linux 와 x86_64, rootful Podman, SELinux 볼륨 라벨.
 - Quadlet 유닛, 그리고 systemd 아래에서 `ExecStartPre` 로 도는 `guard`. `quadlet
   --dry-run` 만 돌렸습니다.
 - 실제 서버 두 대, 실제 네트워크, 실제 디스크. 모든 시간은 다른 시험이 함께 돌던
@@ -216,7 +218,6 @@ etcdduet-bundle.tar` 로 묶고 서버에서 `etcdduet load --in etcdduet-bundle
 - etcd 3.6 과 3.5. 이미지 태그는 옵션(`--image`)이지만 다른 버전은 돌려 보지
   않았습니다.
 - 인증서 교체, `backup` 을 쌍으로 복원하기, etcd 업그레이드.
-- CI 워크플로와 `shellcheck`.
 
 항목마다 무엇이 있어야 잴 수 있는지까지 적은 전체 목록은
 [docs/scenarios.md](docs/scenarios.md#not-measured) 에 있습니다.
