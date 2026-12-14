@@ -92,8 +92,8 @@ print("" if v is None else v)' "$1"; }
 
 # same_index [SECONDS]: wait until both nodes report the same raft index
 same_index() {
-  local i n=$(( ${1:-30} * 5 )) x
-  for i in $(seq $n); do
+  local n=$(( ${1:-30} * 5 )) x
+  for _ in $(seq $n); do
     x=$(sf a raftIndex)
     [ -n "$x" ] && [ "$x" = "$(sf b raftIndex)" ] && return 0
     sleep 0.2
