@@ -1,5 +1,7 @@
 # Test results
 
+[Two-guest trial](operations.md) · [Machine-readable evidence](two-guest.json)
+
 Complete, unedited output of the test scripts (the last line, `exit N`, is
 the script's exit status, added by the shell that ran it). Every number in the README
 files and in [docs/scenarios.md](../../docs/scenarios.md) is in one of these

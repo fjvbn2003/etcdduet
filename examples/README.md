@@ -148,10 +148,9 @@ The unit runs `etcdduet guard` before every start (step 8) and `etcdduet
 settle` after it, which waits until etcd answers and, for a follow, gives
 the lead a small write to commit meanwhile
 ([docs/design.md](../docs/design.md#joining-two-things-etcd-does-to-a-new-learner)).
-**This unit was
-never started by the author**: there was no Podman and no systemd where 0.1.0
-was developed. `etcdduet quadlet --dry-run` prints it without writing
-anything. With Docker there is no unit; the containers have no restart policy
+The [Quadlet integration test](../test/quadlet.sh) runs a pair through
+a service restart. Preview the unit with `etcdduet quadlet --dry-run`.
+With Docker there is no unit; the containers have no restart policy
 on purpose, so after a reboot run `etcdduet up` from your own boot script.
 If something else starts the container (`docker start`), run `etcdduet
 settle` afterwards.
@@ -281,11 +280,15 @@ A follow is a second copy, not a backup: a deleted key is deleted on both
 servers a moment later.
 
 ```sh
-etcdduet backup --to /backup/etcd-$(date +%Y%m%d).db
+snapshot="/backup/etcd-$(date -u +%Y%m%dT%H%M%SZ).db"
+etcdduet backup --to "$snapshot"
+etcdduet verify-backup "$snapshot"
+etcdduet verify-backup "$snapshot" --restore-test
 ```
 
-It works on either node (take it on the follow to keep the load off the
-lead), checks the file with `etcdutl snapshot status` and prints the
-revision, the number of keys and the hash. The file is as secret as the
-data. Restoring a backup into a pair is not a command of etcdduet 0.1.0 and
-was not measured; it is `etcdutl snapshot restore` and a new first start.
+The voter or learner can take a snapshot. Check its revision before
+relying on a learner's copy. Existing destinations require an explicit
+`--replace`. Treat the file as sensitive. The last command runs an isolated
+restore with a locally available image. It leaves the pair alone.
+See the [backup drill](../docs/operations.md#drill-a-copied-backup) for
+the scope of the check and full recovery considerations.

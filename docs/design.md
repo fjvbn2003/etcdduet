@@ -271,8 +271,9 @@ a gateway's, and then the two members would refuse each other. The tool
 turns this second check off (`skip-client-san-verification`) and relies on
 the common name. What was measured is the tool's own request from the host
 through Docker Desktop's forwarding: refused with the address check on,
-accepted with it off. Peer traffic between two real hosts was not measured
-in either setting.
+accepted with it off. The default configuration also worked across two
+Rocky Linux guests through published ports. The alternate setting was
+not measured between guests.
 
 `allowed-cn` is a list in the configuration file of etcd 3.7.4. Other etcd
 versions were not tried.
@@ -401,7 +402,6 @@ as e13): its loss is the snapshot interval by construction.
   flag as a fatal error. The node's container carries `ETCDCTL_ENDPOINTS`,
   `ETCDCTL_CACERT`, `ETCDCTL_CERT` and `ETCDCTL_KEY`; the tool never passes
   the matching flags, and `etcdduet ctl -- ...` must not either.
-- Everything was developed and measured with Docker on macOS (arm64). The
-  CI runs the scenarios on x86_64 Linux with Docker and with rootless Podman
-  4.9.3, and they pass there; SELinux, rootful Podman and the Quadlet unit
-  are not measured. The list is in [scenarios.md](scenarios.md#not-measured).
+- [Two-host coverage](../test/results/operations.md) includes rootless
+  Podman, SELinux, TLS over published ports and user Quadlet services.
+  See [open test cases](scenarios.md#not-measured).

@@ -846,7 +846,7 @@ ok    quadlet --dry-run prints a unit whose start runs the guard first (the unit
 - Every secret file has mode 0600, and neither the password nor a private
   key appears in any command's output, in `docker inspect` or in the
   containers' logs.
-- The Quadlet unit was printed and never started.
+- This scenario printed the unit. A separate [Quadlet test](../test/quadlet.sh) starts it.
 
 <a id="e19"></a>
 
@@ -995,7 +995,7 @@ The design draft was written before anything was run. What changed:
 | Rejoining is a matter of copying the data | The data is there in 0.1 s; the member then waits 7 s in half of the joins, and on an idle lead may never answer | The tool writes on the lead while it waits (e07, e21) |
 | e13: one member and periodic snapshots as a control | Not run | The comparison in the design notes is by construction, and says so |
 | e16: three ways of peer TLS | One way measured (certificates of one CA, `allowed-cn`) | The others are in [Not measured](#not-measured) |
-| e17: the Quadlet unit under systemd, rootless Podman | Not run: no Linux host and no Podman | Only `quadlet --dry-run` |
+| e17, Quadlet under systemd | Follow-up on Rocky Linux with rootless Podman | [Checks](../test/results/operations.md) |
 | e18: everything again on arm64 Docker | This is that run. The CI runs on x86_64 with Docker and Podman pass the same checks; their timings are not compared here | |
 | e00 also on etcd 3.6.17 | Not run: only the 3.7.4 image was available | |
 
@@ -1035,15 +1035,20 @@ needs a check against the current source and the issue tracker first.
 
 <a id="not-measured"></a>
 
+## Additional operational checks
+
+A later [two-guest run](../test/results/operations.md) covered x86_64
+Linux, rootless Podman and SELinux. `test/quadlet.sh` exercises both
+generated units, the boot guards, restart and replication. The e01 snapshot
+test now also restores a copied learner snapshot in a networkless container.
+The timings in the original reports above remain the original measurements.
+
 ## Not measured
 
-| What | Why not | What it needs |
+| What | Scope still open | What it needs |
 |---|---|---|
-| Linux and x86_64 outside CI | Only a macOS laptop was available. The CI runs every scenario on GitHub's ubuntu-24.04 x86_64 runners with Docker 28.0.4 and with Podman 4.9.3 as the runner's unprivileged user; 143 of 143 passed with each ([`0.1.0-x86_64-ci-docker.log`](../test/results/0.1.0-x86_64-ci-docker.log), [`0.1.0-x86_64-ci-podman.log`](../test/results/0.1.0-x86_64-ci-podman.log)). The numbers on this page are from the Mac | Your own Linux host: `make test` |
-| Rootful Podman | Only the CI runner's unprivileged user ran Podman | The same, as root. Open points: the volume option `:z`, the log driver's limits, ownership of a host data directory |
-| SELinux | macOS | A host with SELinux enforcing; the tool adds `:z` to host directories with Podman on Linux, which was never executed |
-| The Quadlet unit, `guard` as `ExecStartPre`, `settle` as `ExecStartPost` (planned as e17) | No systemd, no Podman | A Linux host with Podman 4.4 or later; run e01 to e09 with the unit instead of `up` |
-| Two real servers | One machine | Real latency changes e04's "nothing missing on a healthy link" first of all |
+| Rootful Podman | Tests used an unprivileged user | Recheck volume ownership, labeling and log limits |
+| Physical hosts and routed WANs | The two guests used one cluster network | Measure workload and failure behavior at representative latency |
 | etcd 3.6 and 3.5 | Only the 3.7.4 image was approved for download | `ETCDDUET_TEST_IMAGE=... make test explore` after pulling the image |
 | One member with periodic snapshots (planned as e13) | Not written | A scenario that restores the last snapshot and counts the loss |
 | `make-mirror` in both directions | Not written | An addition to e14 |

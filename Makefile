@@ -9,9 +9,9 @@
 # The runtime is Podman, or Docker where there is no Podman; ETCDDUET_RUNTIME=docker forces Docker.
 
 SHELL := /bin/bash
-SCRIPTS := test/lib.sh test/scenarios.sh test/explore/e00.sh
+SCRIPTS := test/lib.sh test/scenarios.sh test/quadlet.sh test/explore/e00.sh
 
-.PHONY: lint test explore clean
+.PHONY: lint unit test explore clean
 
 lint:
 	python3 -c "import ast, sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]" bin/etcdduet test/probe.py
@@ -24,7 +24,10 @@ lint:
 	  echo "shellcheck not found: skipped"; \
 	fi
 
-test:
+unit:
+	python3 test/test_operations.py
+
+test: unit
 	test/scenarios.sh $(T)
 
 explore:

@@ -1,17 +1,14 @@
 # etcdduet
 
-서버 두 대로 돌리는 etcd 입니다. 투표 멤버 하나와 learner 하나를 두고, 어느 서버가
-어느 쪽을 맡을지는 명령 세 개로 바꿉니다. 세 번째 노드도, 공유 볼륨도, 가상 IP 도
-쓰지 않습니다. Podman 이나 Docker 만 있으면 됩니다.
+[![CI](https://github.com/fjvbn2003/etcdduet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/fjvbn2003/etcdduet/actions/workflows/ci.yml)
 
-서버가 정확히 두 대이고, 그 옆에 Kubernetes 나 세 번째 장비를 둘 수 없는데, etcd 를
-요구하는 소프트웨어는 돌려야 하는 운영자를 위한 도구입니다.
+[English](README.md) · [빠른 시작](#빠른-시작) · [모니터링과 복구](docs/operations.ko.md) · [통신 단절 실험](https://github.com/fjvbn2003/duet-lab/blob/main/README.ko.md) · [두 VM 시험 결과](test/results/operations.md)
 
-서버 1 에는 클러스터의 유일한 투표 멤버(**lead**)가 있고 모든 쓰기를 받습니다. 서버
-2 에는 learner(**follow**)가 있습니다. follow 는 모든 변경을 조금 뒤에 받고, 조금
-낡은 읽기와 스냅샷을 내주며, 멈추거나 회선이 끊겨도 lead 는 영향을 받지 않습니다.
-어느 서버가 lead 인지는 etcdduet 이 정하지 않습니다. 사람이 명령 한 줄로 정하고,
-도구는 그 명령을 틀리기 어렵게 만듭니다.
+**두 번째 서버에 복구용 etcd 복제본을 유지합니다.** 투표 멤버 한 대가
+쓰기를 받고, 학습자 한 대는 비동기로 따라가며 이전 값의 조회와 스냅샷 생성을
+지원합니다. 두 사본을 같은 리비전에서 비교하고 백업을 오프라인으로 확인하거나,
+정기 점검 때 쓰기 역할을 넘길 수 있습니다. Podman 또는 Docker에서 실행하며
+투표 멤버를 잃으면 운영자가 조치해야 합니다.
 
 etcdduet 은 파이썬 파일 하나(표준 라이브러리만 사용)이고, 다음 일을 합니다.
 
@@ -30,7 +27,7 @@ etcdduet 은 파이썬 파일 하나(표준 라이브러리만 사용)이고, �
 - 검사까지 마친 스냅샷을 뜨고(`backup`), 레지스트리에 닿지 못하는 서버를 위해 etcd
   이미지와 도구 자신을 파일 하나로 묶습니다(`bundle`, `load`).
 
-[English](README.md) · [쓰는 순서대로](examples/README.md) · [설계 노트](docs/design.md) · [실측한 시나리오](docs/scenarios.md)
+[쓰는 순서대로](examples/README.md) · [설계 노트](docs/design.md) · [실측한 시나리오](docs/scenarios.md)
 
 > **먼저 읽어 주십시오.**
 >
@@ -60,8 +57,8 @@ etcdduet 은 파이썬 파일 하나(표준 라이브러리만 사용)이고, �
 (arm64, Docker Desktop)의 Docker 29.7.2 이고, 두 노드는 그 한 대 위의 컨테이너
 둘입니다. CI 는 같은 시나리오 18개를 GitHub 의 x86_64 Linux 러너(ubuntu-24.04)에서
 Docker 28.0.4 와, 러너의 일반 사용자로 돌린 Podman 4.9.3 으로 돌립니다. 둘 다 검사
-143개를 모두 통과했습니다(run [49226887280](https://github.com/fjvbn2003/etcdduet/actions/runs/49226887280)). SELinux, systemd, 실제 서버 두 대 사이에서는
-실측하지 않았습니다([무엇을 실측했고 무엇을 못 했는지](docs/scenarios.md#not-measured)).
+143개를 모두 통과했습니다(run [49226887280](https://github.com/fjvbn2003/etcdduet/actions/runs/49226887280)).
+[두 VM에서의 배포 검증](#배포-검증)도 참고하세요.
 라이선스는 [MIT No Attribution](LICENSE) 입니다.
 
 ## 왜 보통 멤버 둘이나 미러가 아닌가
@@ -122,6 +119,23 @@ etcdduet-bundle.tar` 로 묶고 서버에서 `etcdduet load --in etcdduet-bundle
 애플리케이션 연결, 재부팅, `promote`, `rejoin` 까지 포함한 전체 순서는
 [examples/README.md](examples/README.md) 에 있습니다.
 
+## 운영 상태 확인
+
+설정이 끝나면 주기적인 점검에는 읽기 전용 `check`를 사용합니다.
+멤버 구성과 Raft 진행 상황, 인증서 만료 시각을 확인합니다. `status`는 기본적으로 실제 쓰기를 시도합니다.
+
+```sh
+bin/etcdduet check --json
+bin/etcdduet check --prometheus --max-lag-entries 100
+```
+
+정상은 종료 코드 0, 이상 감지는 1입니다. 위 기준값은 예시입니다.
+스냅샷을 복사한 뒤 `verify-backup FILE`로 검사합니다. 기존 파일을 교체하려면 `backup --to FILE --replace`를 명시합니다.
+
+[운영 가이드](docs/operations.ko.md)에서 지표와 복구 순서를 확인하거나
+[Duet Lab](https://github.com/fjvbn2003/duet-lab/blob/main/README.ko.md)에서
+`./duet-lab run etcd --report replay.html`로 임시 노드 두 대의 통신 단절을 재현할 수 있습니다.
+
 ## 명령
 
 | 명령 | 하는 일 | 종료 코드 |
@@ -130,13 +144,15 @@ etcdduet-bundle.tar` 로 묶고 서버에서 `etcdduet load --in etcdduet-bundle
 | `up` | 처음에는 `--role lead` 또는 `--role follow` 로 노드를 구성하고 띄웁니다. 그 뒤에는 `guard` 가 허락하면 원래 역할로 다시 띄웁니다 | 0 올라옴, 1 거절 또는 응답 없음 |
 | `down` | 컨테이너를 지웁니다. 자료와 설정은 남습니다 | 0 |
 | `guard` | 이 노드의 etcd 를 띄워도 되는가. 상대가 어느 세대의 lead 인지 묻습니다 | 0 된다, 1 안 된다 |
+| `check [--json] [--max-lag-entries N]` | 읽기 전용 복제 상태 점검. `--prometheus` 출력도 지원합니다. | 0 정상, 1 이상 |
 | `status [--json]` | 역할, 세대, 지연, follow 까지 잰 표시 쓰기, 인증서 만료일, 옛 디렉터리 | 0 HEALTHY, 1 DEGRADED |
 | `verify [--keys-only] [--prefix P] [--hash] [--json]` | 두 노드를 같은 리비전에서 비교 | 0 같음, 1 다름 |
 | `switch` | 계획된 역할 교대. follow 에서 실행하면 그 노드가 lead 가 됩니다. 그다음 옛 lead 에서 `rejoin --yes` | 0 끝남, 1 거절 또는 중간에 멈춤 |
 | `promote [--accept-data-loss]` | lead 가 사라졌을 때 이 follow 로 한 멤버짜리 클러스터를 다시 세웁니다. 옵션이 없으면 설명만 합니다 | 0 승격, 1 바뀐 것 없음 |
 | `rejoin [--yes] [--fresh]` | 이 노드를 새 디렉터리에서 상대의 follow 로 만듭니다. 옛 디렉터리는 남깁니다 | 0 합류, 1 바뀐 것 없음 |
 | `salvage [--dir D] [--json]` | 이 노드의 옛 디렉터리에서, 승격 시점 뒤에 쓰인 것을 나열합니다 | 0 |
-| `backup [--to FILE]` | 이 노드의 스냅샷을 뜨고 `etcdutl` 로 검사합니다 | 0 |
+| `backup [--to FILE] [--replace]` | 이 노드의 스냅샷을 뜨고 `etcdutl` 로 검사합니다 | 0 |
+| `verify-backup FILE [--restore-test]` | SHA-256을 오프라인으로 확인합니다. 선택 시 격리된 환경에서 복원 후 DB를 읽습니다. | 0 성공, 1 실패 |
 | `ctl [--peer] -- ARGS` | 이 노드(또는 상대)에서 root 로 `etcdctl ARGS` | etcdctl 의 것 |
 | `settle` | 이 노드의 etcd 가 응답할 때까지 기다립니다. 다른 것이 띄운 컨테이너를 위한 명령입니다(유닛이 시작할 때마다 실행합니다). follow 가 응답하지 않는 동안 lead 에 작은 쓰기를 1초에 하나씩 줍니다([e21](docs/scenarios.md#e21)) | 0 응답함, 1 아직 |
 | `quadlet [--dry-run]` | 시작 전에 `guard` 를, 시작 뒤에 `settle` 을 돌리는 Podman Quadlet 유닛 | 0 |
@@ -208,13 +224,19 @@ etcdduet-bundle.tar` 로 묶고 서버에서 `etcdduet load --in etcdduet-bundle
 이 사실들을 머리줄에 담은 로그가 [`test/results/`](test/results/README.md) 에
 있습니다.
 
+## 배포 검증
+
+2026년 12월 14일(UTC) SELinux 강제 모드와 루트리스 Podman 5.8.2를 사용하는
+Rocky Linux 9.8 x86_64 KubeVirt VM 두 대에서 투표 멤버와 학습자를 실행했습니다.
+통신을 차단한 동안 과거 값이 조회되는 것을 확인했습니다. 다시 연결한 후 같은
+리비전에서 두 사본을 비교했고 사용자 systemd로 양쪽 Quadlet 유닛의 시작과
+재시작을 확인했습니다. 학습자에서 복사한 스냅샷도 격리된 환경에 복원했습니다.
+
+[검증 기록](test/results/operations.md) · [백업 복원 훈련](docs/operations.ko.md#복사한-백업-복원-훈련)
+
 ## 미실측
 
-- CI 러너 밖의 Linux 와 x86_64, rootful Podman, SELinux 볼륨 라벨.
-- Quadlet 유닛, 그리고 systemd 아래에서 `ExecStartPre` 로 도는 `guard`. `quadlet
-  --dry-run` 만 돌렸습니다.
-- 실제 서버 두 대, 실제 네트워크, 실제 디스크. 모든 시간은 다른 시험이 함께 돌던
-  노트북 한 대에서 잰 값입니다.
+- rootful Podman, 물리 서버 장애, 장거리 통신망
 - etcd 3.6 과 3.5. 이미지 태그는 옵션(`--image`)이지만 다른 버전은 돌려 보지
   않았습니다.
 - 인증서 교체, `backup` 을 쌍으로 복원하기, etcd 업그레이드.

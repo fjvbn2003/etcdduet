@@ -1,0 +1,83 @@
+{
+  "observed_at": "2026-12-14T16:24:14+00:00",
+  "steps": [
+    {
+      "phase": "connected",
+      "elapsed_ms": 1164,
+      "a": "v1",
+      "b": "v1",
+      "check": {
+        "healthy": true,
+        "metrics": {
+          "certificate_expiration_timestamp_seconds": 2112625449,
+          "lag_entries": 0,
+          "local_lead": 1
+        },
+        "nodes": {
+          "local": true,
+          "peer": true
+        },
+        "reasons": [],
+        "schema": 1,
+        "tool": "etcdduet"
+      }
+    },
+    {
+      "phase": "partitioned",
+      "elapsed_ms": 5125,
+      "a": "v2",
+      "b": "v1",
+      "check": {
+        "healthy": false,
+        "metrics": {
+          "certificate_expiration_timestamp_seconds": 2112625449
+        },
+        "nodes": {
+          "local": true,
+          "peer": false
+        },
+        "reasons": [
+          "peer_unavailable"
+        ],
+        "schema": 1,
+        "tool": "etcdduet"
+      }
+    },
+    {
+      "phase": "reconnected",
+      "elapsed_ms": 9284,
+      "a": "v2",
+      "b": "v2",
+      "check": {
+        "healthy": true,
+        "metrics": {
+          "certificate_expiration_timestamp_seconds": 2112625449,
+          "lag_entries": 0,
+          "local_lead": 1
+        },
+        "nodes": {
+          "local": true,
+          "peer": true
+        },
+        "reasons": [],
+        "schema": 1,
+        "tool": "etcdduet"
+      }
+    }
+  ],
+  "verified": true,
+  "duration_ms": 11575,
+  "engine": "etcd",
+  "tool": "etcdduet",
+  "source_sha256": {
+    "bin/etcdduet": "34d9ec5b8d82518fab11704b39220224831418a6dd159297f45abc7a2a76ffcd"
+  },
+  "image_tag": "gcr.io/etcd-development/etcd:v3.7.4",
+  "image_id": "sha256:f4ffa6a96403c4245617d1ce46b6530a2359e79fbbff85face0ae305f9a811dd",
+  "observers": "site A",
+  "promtool": {
+    "version": "3.5.0",
+    "direct": "pass",
+    "collector": "pass"
+  }
+}

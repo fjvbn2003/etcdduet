@@ -1,18 +1,14 @@
 # etcdduet
 
-etcd on two servers: one voting member, one learner, and three commands to
-change which server is which. No third node, no shared volume, no virtual IP.
-Podman or Docker is all it needs.
+[![CI](https://github.com/fjvbn2003/etcdduet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/fjvbn2003/etcdduet/actions/workflows/ci.yml)
 
-It is for the operator who has exactly two servers, cannot put Kubernetes or
-a third machine next to them, and still has software that wants an etcd.
+[한국어](README.ko.md) · [Quick start](#quick-start) · [Monitoring and recovery](docs/operations.md) · [Network partition lab](https://github.com/fjvbn2003/duet-lab) · [Two-VM trial](test/results/operations.md)
 
-Server 1 runs the cluster's only voting member (the **lead**) and takes every
-write. Server 2 runs a learner (the **follow**): it receives every change a
-moment later, serves stale reads and snapshots, and can be stopped or cut off
-without the lead noticing. etcdduet does not decide by itself which server
-leads. A person does, with one command, and the tool makes that command hard
-to get wrong.
+**Keep a recoverable etcd copy on a second server.** One voter accepts
+writes. A learner follows asynchronously and can serve stale reads and
+snapshots. Compare both copies at one revision, verify a backup offline,
+or move leadership during maintenance. This layout uses Podman or Docker
+and requires a human decision after losing the voter.
 
 It is one Python file (standard library only) that
 
@@ -31,7 +27,7 @@ It is one Python file (standard library only) that
 - takes a checked snapshot (`backup`), and packs the etcd image and itself
   into one file for a server without a registry (`bundle`, `load`).
 
-[한국어 문서](README.ko.md) · [In the order you would do it](examples/README.md) · [Design notes](docs/design.md) · [Measured scenarios](docs/scenarios.md)
+[In the order you would do it](examples/README.md) · [Design notes](docs/design.md) · [Measured scenarios](docs/scenarios.md)
 
 > **Read this first.**
 >
@@ -63,9 +59,8 @@ Status: experimental (0.1.0). Measured with etcd 3.7.4 on one host: Docker
 29.7.2 on macOS (arm64, Docker Desktop), with the two nodes as containers on
 that one machine. The CI runs the same 18 scenarios on GitHub's x86_64 Linux
 runners (ubuntu-24.04) with Docker 28.0.4 and with Podman 4.9.3 as the
-runner's unprivileged user: 143 of 143 checks passed with each (run [49226887280](https://github.com/fjvbn2003/etcdduet/actions/runs/49226887280)). It has
-not been measured with SELinux, under systemd, or between two real servers
-([what was measured and what was not](docs/scenarios.md#not-measured)).
+runner's unprivileged user: 143 of 143 checks passed with each (run [49226887280](https://github.com/fjvbn2003/etcdduet/actions/runs/49226887280)). See also the
+[two-VM deployment checks](#deployment-checks).
 Released under the [MIT No Attribution](LICENSE) license.
 
 ## Why not two ordinary members, or a mirror?
@@ -127,6 +122,23 @@ the server ([e19](docs/scenarios.md#e19)).
 The whole sequence, including applications, reboots, `promote` and `rejoin`,
 is in [examples/README.md](examples/README.md).
 
+## Monitor an existing pair
+
+Use `check` for periodic, read-only monitoring of membership, Raft progress and certificate expiry.
+`status` attempts a real test write by default.
+
+```sh
+bin/etcdduet check --json
+bin/etcdduet check --prometheus --max-lag-entries 100
+```
+
+A healthy check exits 0. A degraded check exits 1. The threshold above is an example.
+Use `verify-backup FILE` after copying a snapshot. An existing destination requires explicit `backup --to FILE --replace`.
+
+See the [operations guide](docs/operations.md) for metrics and recovery steps.
+To try a partition on a disposable pair, run
+`./duet-lab run etcd --report replay.html` in [Duet Lab](https://github.com/fjvbn2003/duet-lab).
+
 ## Commands
 
 | Command | What it does | Exit |
@@ -135,13 +147,15 @@ is in [examples/README.md](examples/README.md).
 | `up` | First time, with `--role lead` or `--role follow`: set the node up and start it. Later: restart it as whatever it was, if `guard` agrees | 0 up, 1 refused or not answering |
 | `down` | Remove the container. Data and config stay | 0 |
 | `guard` | May this node's etcd start? Asks the peer which generation it leads | 0 yes, 1 no |
+| `check [--json] [--max-lag-entries N]` | Read-only replication checks. Also accepts `--prometheus`. | 0 healthy, 1 degraded |
 | `status [--json]` | Roles, generation, lag, a marker write timed to the follow, certificate expiry, old directories | 0 HEALTHY, 1 DEGRADED |
 | `verify [--keys-only] [--prefix P] [--hash] [--json]` | Compare both nodes at one revision | 0 identical, 1 different |
 | `switch` | Planned exchange of roles. Run on the follow: it becomes the lead; then `rejoin --yes` on the old lead | 0 done, 1 refused or stopped half way |
 | `promote [--accept-data-loss]` | The lead is gone: rebuild a one-member cluster from this follow. Without the option it only explains | 0 promoted, 1 nothing changed |
 | `rejoin [--yes] [--fresh]` | Make this node the follow of the peer on a new directory; the old one is kept | 0 joined, 1 nothing changed |
 | `salvage [--dir D] [--json]` | List what an old directory of this node holds that was written after the promote | 0 |
-| `backup [--to FILE]` | A snapshot of this node, checked with `etcdutl` | 0 |
+| `backup [--to FILE] [--replace]` | A snapshot of this node, checked with `etcdutl` | 0 |
+| `verify-backup FILE [--restore-test]` | Check the SHA-256 trailer offline. Optionally restore and inspect an isolated backend | 0 checked, 1 failed |
 | `ctl [--peer] -- ARGS` | `etcdctl ARGS` on this node (or the peer) as root | etcdctl's |
 | `settle` | Wait until this node's etcd answers. For a container that something else started (the unit runs it after every start): while a follow does not answer, it gives the lead one small write a second to commit ([e21](docs/scenarios.md#e21)) | 0 answers, 1 not yet |
 | `quadlet [--dry-run]` | A Podman Quadlet unit whose start runs `guard` first and `settle` afterwards | 0 |
@@ -149,7 +163,7 @@ is in [examples/README.md](examples/README.md).
 | `version`, `--version` | The tool; with `version` also Python, the runtime, the image and the etcd in it | 0 |
 
 Exit 2 always means the command line was wrong or the node could not be asked
-at all. Every command takes `--name` (container name, default `etcdduet`),
+at all. Node commands take `--name` (container name, default `etcdduet`),
 `--conf` (config directory, default `~/.config/etcdduet/NAME`) and
 `--runtime`.
 
@@ -216,14 +230,22 @@ Measured on the test rig; the numbers are from
 The logs, with these facts in their headers, are in
 [`test/results/`](test/results/README.md).
 
+## Deployment checks
+
+On 2026-12-14 UTC, we tested a voter and learner on separate Rocky Linux
+9.8 x86_64 KubeVirt guests with SELinux enforcing and rootless Podman 5.8.2.
+We isolated the hosts, observed a stale read, restored the link and verified
+both copies at one revision. The generated Quadlet units started and
+restarted both members under user systemd. An isolated restore drill
+validated a snapshot copied off the learner.
+
+See the [recorded check](test/results/operations.md) and the
+[backup drill](docs/operations.md#drill-a-copied-backup). Timings in the
+original reports above come from one laptop.
+
 ## Not measured
 
-- Linux and x86_64 outside the CI runners, rootful Podman, SELinux volume
-  labels.
-- The Quadlet unit and `guard` as `ExecStartPre` under systemd. Only
-  `quadlet --dry-run` was run.
-- Two real servers, a real network, real disks. All timings are from one
-  laptop that ran other test suites at the same time.
+- Rootful Podman, physical server failures and long-distance connections.
 - etcd 3.6 and 3.5. The image tag is an option (`--image`), nothing else was
   tried.
 - Replacing certificates, restoring a `backup` into a pair, upgrading etcd.

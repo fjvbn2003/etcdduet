@@ -29,6 +29,8 @@ Attach the output of `etcdduet version`.
 
 ```sh
 make lint                 # syntax of the tool and the scripts, and shellcheck if it is installed
+make unit                 # offline checks and guard regressions, no containers
+test/quadlet.sh           # disposable Linux host with rootless Podman and user systemd
 make test                 # all scenarios; Podman, or Docker where there is no Podman
 make test T="e01 e06"     # only these scenarios
 ETCDDUET_RUNTIME=docker make test

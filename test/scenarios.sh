@@ -33,6 +33,19 @@ e01() { echo "== e01 start, join, what the learner answers, how long a write tak
   echo "  the two \`etcdduet up\` commands took $T_UP_A ms (lead: create the cluster in a container without a network, enable authentication, start) and $T_UP_B ms (follow), python and container start included"
   check "status says HEALTHY on the lead" Ea status
   check "status says HEALTHY on the follow" Eb status
+  local report probe_rc anchor
+  anchor=$(rev a)
+  report=$(Ea check --json); probe_rc=$?
+  if [ "$probe_rc" = 0 ] && echo "$report" | python3 -c '
+import json, sys
+r = json.load(sys.stdin)
+sys.exit(0 if r["healthy"] and all(r["nodes"].values()) and not r["reasons"]
+         and r["metrics"]["lag_entries"] >= 0 else 1)'; then
+    ok "read-only check reports both nodes and lag_entries"
+  else bad "check --json: $report (rc=$probe_rc)"; fi
+  report=$(Eb check --prometheus); probe_rc=$?
+  [ "$probe_rc" = 0 ] && echo "$report" | grep -Fxq 'duet_healthy{tool="etcdduet"} 1' && ok "healthy Prometheus sample" || bad "check --prometheus: $report"
+  [ -n "$anchor" ] && [ "$anchor" = "$(rev a)" ] && ok "check did not write a canary" || bad "check changed the canary"
   Ea status | ind
   echo "  -- what the learner answers (etcdctl inside its container, root certificate)"
   out=$(q b get --consistency=s "$K_GEN" | line); case "$out" in *'"gen"'*) ok "serializable read on the learner: answered";; *) bad "serializable read on the learner: $out";; esac
@@ -65,6 +78,30 @@ e01() { echo "== e01 start, join, what the learner answers, how long a write tak
   out=$(Ea backup); echo "$out" | head -1 | ind
   out=$(Eb backup --to "$WORK/e01-backup.db"); rc=$?
   [ $rc = 0 ] && [ "$(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$WORK/e01-backup.db")" = 0o600 ] && ok "backup --to on the follow: $(echo "$out" | head -1 | sed "s|$WORK|.work|g")" || bad "backup --to: $out"
+  check "offline checksum of the copied snapshot" bin/etcdduet verify-backup "$WORK/e01-backup.db"
+  local snapshot_rev
+  snapshot_rev=$(echo "$out" | sed -n 's/^backup: revision \([0-9]*\),.*/\1/p')
+  out=$(bin/etcdduet verify-backup "$WORK/e01-backup.db" --restore-test 2>&1); rc=$?
+  if [ $rc = 0 ] && [ -n "$snapshot_rev" ] && echo "$out" | grep -q "restore ok: revision $snapshot_rev,"; then
+    ok "restored the copied learner snapshot in isolation at the original revision $snapshot_rev"
+  else bad "isolated restore: $out"; fi
+  check "the restore drill kept the source snapshot intact" bin/etcdduet verify-backup "$WORK/e01-backup.db"
+  # A correct checksum alone cannot prove the payload is an etcd backend.
+  python3 -c 'import hashlib, sys
+payload = b"fixture" * 2048
+with open(sys.argv[1], "wb") as f:
+    f.write(payload + hashlib.sha256(payload).digest())' "$WORK/fake-snapshot.db"
+  if bin/etcdduet verify-backup "$WORK/fake-snapshot.db" >/dev/null &&
+      ! bin/etcdduet verify-backup "$WORK/fake-snapshot.db" --restore-test >/dev/null 2>&1; then
+    ok "a checksummed non-database cannot pass a restore drill"
+  else bad "accepted an unrestorable backup"; fi
+  rm -f "$WORK/fake-snapshot.db"
+  printf 'keep' > "$WORK/last-good.db"
+  Ea backup --to "$WORK/last-good.db" >/dev/null 2>&1; rc=$?
+  [ "$rc" = 1 ] && [ "$(head -c 4 "$WORK/last-good.db")" = keep ] && ok "backup never overwrites an existing file by default" || bad "backup replaced the last good file"
+  check "explicit replacement publishes a checked snapshot" Ea backup --to "$WORK/last-good.db" --replace
+  check "the replacement passes its offline checksum" bin/etcdduet verify-backup "$WORK/last-good.db"
+  rm -f "$WORK/last-good.db"
   rm -f "$WORK/e01-backup.db"
   echo "  -- an empty follow joins a lead that holds data"
   $CT rm -f ed-b >/dev/null; $CT volume rm -f ed-b-data >/dev/null; rm -rf "$WORK/conf-b"
@@ -279,6 +316,14 @@ e08() { echo "== e08 split brain: the link is cut, the follow is promoted, both 
   echo "  B's log since then: $($CT logs --since 9s ed-b 2>&1 | grep -c 'cluster ID mismatch') such lines; panics on either: $($CT logs ed-a 2>&1 | grep -c '^panic')/$($CT logs ed-b 2>&1 | grep -c '^panic')"
   out=$(Ea status); rc=$?; echo "$out" | ind
   [ $rc = 1 ] && case "$out" in *"TWO CLUSTERS"*) ok "status says TWO CLUSTERS";; *) bad "status: no TWO CLUSTERS line";; esac || bad "status (rc=$rc)"
+  local degraded check_rc
+  degraded=$(Ea check --json); check_rc=$?
+  if [ "$check_rc" = 1 ] && echo "$degraded" | python3 -c '
+import json, sys
+r = json.load(sys.stdin)
+sys.exit(0 if not r["healthy"] and "cluster_mismatch" in r["reasons"] else 1)'; then
+    ok "check reports cluster_mismatch"
+  else bad "expected cluster_mismatch: $degraded (rc=$check_rc)"; fi
   out=$(Ea verify); rc=$?; echo "$out" | ind
   [ $rc = 1 ] && case "$out" in *"only here: only-a"*) ok "verify lists what differs between the two clusters";; *) bad "verify: $out";; esac || bad "verify (rc=$rc)"
   out=$(Ea up 2>&1); echo "  \`up\` on A now: $(echo "$out" | head -1 | cut -c1-200)"

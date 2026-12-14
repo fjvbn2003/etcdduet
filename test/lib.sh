@@ -36,7 +36,7 @@ rig_down() {
 rig_clean() { rig_down; rm -f "$WORK/secret"; }
 # For `make clean`: also the scratch files of the scenarios (acknowledgement records, saved tokens of clusters that
 # no longer exist, backups). Files only, and the directory only if that left it empty.
-work_clean() { rig_clean; rm -f "$WORK"/* 2>/dev/null; rmdir "$WORK" 2>/dev/null; return 0; }
+work_clean() { rig_clean; rm -f "${WORK:?}"/* 2>/dev/null; rmdir "$WORK" 2>/dev/null; return 0; }
 
 # The peer port is published on 127.0.0.1 too (client port + 1) and given to the node as --peer-probe:
 # `guard` asks the peer's peer port from the host, and the host cannot reach the link network's addresses

@@ -20,6 +20,8 @@ Python, and `openssl` on the one machine where `etcdduet secret` is run.
 Python 3.6+ standard library only.
 """
 import argparse
+import contextlib
+import fcntl
 import base64
 import concurrent.futures
 import hashlib
@@ -77,14 +79,30 @@ class EtcdError(Exception):
         self.where, self.msg = where, msg
 
 
-def write_private(path, text, mode=0o600):
-    """Create or replace a file that only its owner may read. The mode is set before any content is written."""
-    tmp = path + ".new"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)
+def write_private(path, text, exclusive=False):
+    """Publish complete files only. A failed write leaves the previous inode intact."""
+    parent = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix=".duet-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        if exclusive:
+            os.link(tmp, path)
+            os.unlink(tmp)
+        else:
+            os.replace(tmp, path)
+        tmp = None
+        directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if tmp is not None:
+            os.unlink(tmp)
 
 
 def url(host, port):
@@ -127,13 +145,60 @@ def why(p):
 
 # ---------------------------------------------------------------- the node: its config directory and its container
 
+def stop_container(runtime, name, grace, remove=True):
+    """Confirm identity and shutdown. An unavailable runtime is not evidence of a stopped node."""
+    def call(*cmd):
+        try:
+            return subprocess.run([runtime] + list(cmd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, timeout=grace + 60)
+        except (OSError, subprocess.TimeoutExpired):
+            die("cannot confirm %s stopped. Check %s before continuing" % (name, runtime), 1)
+
+    def inspect(target):
+        p = call("container", "inspect", target)
+        if p.returncode:
+            # Treat a missing name as an idempotent stop only when the runtime
+            # can list its containers and the name really is absent.
+            listing = call("container", "ls", "-a", "--format", "{{.Names}}")
+            if listing.returncode == 0 and name not in listing.stdout.decode("utf-8", "replace").splitlines():
+                return None
+            die("cannot inspect %s. Check the runtime and any systemd unit before continuing" % name, 1)
+        try:
+            info = json.loads(p.stdout.decode())[0]
+            cid = info["Id"]
+            mounts = {m["Destination"] for m in info["Mounts"]}
+            matches = {CONF, DATA} <= mounts
+            if matches and info["Name"].lstrip("/") == name and re.fullmatch("[a-f0-9]{64}", cid):
+                return cid, info["State"]["Status"]
+        except (ValueError, IndexError, KeyError, TypeError, AttributeError):
+            pass
+        die("cannot confirm %s is a etcdduet container. Check its name and mounts" % name, 1)
+
+    current = inspect(name)
+    if not current:
+        return False
+    cid, status = current
+    stopped = ("exited", "stopped", "created", "configured")
+    if status not in stopped:
+        if call("stop", "-t", str(grace), cid).returncode:
+            die("failed to stop %s. Inspect it before continuing" % name, 1)
+        current = inspect(cid)
+        if not current:
+            return True
+        if current[0] != cid or current[1] not in stopped:
+            die("cannot confirm %s stopped. Check its restart policy and any systemd unit" % name, 1)
+    if remove and call("rm", cid).returncode:
+        die("failed to remove %s. Inspect the stopped container and any systemd unit" % name, 1)
+    return True
+
+
 class Node:
     """One node as this host sees it: the runtime, the container, and the state file next to its settings."""
 
     def __init__(self, args, need_state=True):
         self.rt = args.runtime
         self.name = args.name
-        if not NAME_RE.match(self.name):
+        if not NAME_RE.fullmatch(self.name):
             die("--name %r is not a container name" % self.name)
         self.conf = os.path.abspath(os.path.expanduser(getattr(args, "conf", None)
                                                        or os.path.join("~/.config/etcdduet", self.name)))
@@ -157,7 +222,7 @@ class Node:
 
     def container(self, name=None):
         """running, exited, created, ... or "" when there is no such container."""
-        p = self.run("inspect", "-f", "{{.State.Status}}", name or self.name)
+        p = self.run("container", "inspect", "-f", "{{.State.Status}}", name or self.name)
         return p.stdout.decode().strip() if p.returncode == 0 else ""
 
     def running(self):
@@ -314,9 +379,7 @@ class Node:
         write_private(os.path.join(self.mnt, name), json.dumps(c, indent=1, sort_keys=True) + "\n")
 
     def stop(self, name=None, remove=False):
-        self.run("stop", "-t", "30", name or self.name)
-        if remove:
-            self.run("rm", "-f", name or self.name)
+        stop_container(self.rt, name or self.name, 30, remove=remove)
         self.forget()
 
     def start(self):
@@ -337,9 +400,9 @@ class Node:
 
 # ---------------------------------------------------------------- asking etcd
 
-def facts(node, where, timeout=5, via=None):
+def facts(node, where, timeout=5, via=None, grace=20):
     """What `endpoint status` says about a member, reduced to what this tool decides on."""
-    j = node.ctl(where, "endpoint", "status", timeout=timeout, via=via)
+    j = node.ctl(where, "endpoint", "status", timeout=timeout, via=via, grace=grace)
     s = (j[0] if isinstance(j, list) and j else {}).get("Status") or {}
     h = s.get("header") or {}
     errors = [str(e) for e in s.get("errors") or []]
@@ -496,14 +559,17 @@ def cmd_secret(args):
     if len(set(args.host)) < 2:
         die("give --host twice: the address of each server as the other one reaches it\n"
             "  (the certificates are valid for exactly these names; etcd checks them on every connection)")
+    if args.out and os.path.lexists(args.out):
+        die("%s exists. Use a new path to keep the existing secret." % args.out, 1)
     cluster = secrets.token_hex(4)
     bundle = {"etcdduet": 1, "cluster": cluster, "created": now_utc(), "hosts": args.host, "days": args.days,
               "root_password": secrets.token_urlsafe(32), "tls": make_certs(args.host, args.days, cluster)}
     text = json.dumps(bundle, indent=1, sort_keys=True) + "\n"
     if args.out:
-        if os.path.exists(args.out):
+        try:
+            write_private(args.out, text, exclusive=True)
+        except FileExistsError:
             die("%s exists; a new secret would cut the pair that uses the old one. Remove it first if you mean it." % args.out, 1)
-        write_private(args.out, text)
         say("wrote %s (mode 0600): certificates for %s, valid %d days, and the root password" % (args.out, ", ".join(args.host), args.days))
         say("copy the same file to both servers; nothing in it is printed by any etcdduet command")
     else:
@@ -564,16 +630,17 @@ def setup(args):
             opts[k] = json.loads(v)
         except ValueError:
             opts[k] = v
-    # A host directory that does not exist yet: Docker creates it, Podman 4.9.3 refuses to start the
-    # container ("statfs ...: no such file or directory"). Create it here, readable by its owner only.
-    if args.data and args.data.startswith("/") and not os.path.isdir(args.data):
-        os.makedirs(args.data, mode=0o700)
-    os.makedirs(node.mnt, exist_ok=True)
-    os.chmod(node.conf, 0o700)
-    os.chmod(node.mnt, 0o700)
-    for n in TLS_FILES:
-        write_private(os.path.join(node.mnt, n), b["tls"][n])
-    write_private(os.path.join(node.conf, "root.pw"), b["root_password"] + "\n")
+    if not args.dry_run:
+        # A host directory that does not exist yet: Docker creates it, Podman 4.9.3 refuses to start the
+        # container ("statfs ...: no such file or directory"). Create it here, readable by its owner only.
+        if args.data and args.data.startswith("/") and not os.path.isdir(args.data):
+            os.makedirs(args.data, mode=0o700)
+        os.makedirs(node.mnt, exist_ok=True)
+        os.chmod(node.conf, 0o700)
+        os.chmod(node.mnt, 0o700)
+        for n in TLS_FILES:
+            write_private(os.path.join(node.mnt, n), b["tls"][n])
+        write_private(os.path.join(node.conf, "root.pw"), b["root_password"] + "\n")
     node.st = {"version": 1, "name": node.name, "role": args.role, "advertise": args.advertise, "peer": args.peer,
                "client_port": args.client_port, "peer_port": args.peer_port, "image": args.image, "data": args.data or "etcdduet-data",
                "network": args.network or [], "peer_probe": args.peer_probe or "",
@@ -615,7 +682,6 @@ def init_lead(node, args):
     d = node.new_dir(1)
     token = node.new_token(1)
     node.write_config(d, [node.member()], 1, state="new", name="init.json", token=token)
-    node.run("rm", "-f", init)
     p = subprocess.run(node.run_cmd("init.json", init, isolated=True), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if p.returncode != 0:
         die("could not start the container: %s" % why(p), 1)
@@ -710,7 +776,7 @@ def join_as_learner(node, wait, how):
     st.update(gen=gen, dir=d, dirs=st["dirs"] + [d], initialised=True, role="follow", cluster_id=peer["cluster_id"])
     node.save()
     t0 = time.monotonic()
-    node.run("rm", "-f", node.name)
+    node.stop(remove=True)
     node.start()
     last, nudge = [None], Nudge(node)
 
@@ -735,10 +801,12 @@ def join_as_learner(node, wait, how):
 def cmd_up(args):
     probe = Node(args, need_state=False)
     first = not probe.st.get("initialised")
+    if first and not args.dry_run and probe.container():
+        die("a container named %s already exists. Inspect it before initializing this node" % probe.name, 1)
     node = setup(args) if first else probe
     st = node.st
     if not first:
-        if args.when_peer_unreachable:
+        if args.when_peer_unreachable and not args.dry_run:
             st["when_peer_unreachable"] = args.when_peer_unreachable
             node.save()
         given = [o for o in ("role", "peer", "advertise", "secret_file", "data", "network", "publish", "etcd_option", "peer_probe") if getattr(args, o)]
@@ -748,14 +816,11 @@ def cmd_up(args):
             say("      to change other settings, edit %s and run `etcdduet down` and `up`." % os.path.join(node.conf, "state.json"))
     if args.dry_run:
         if first and st["role"] == "lead":
-            node.write_config("gen-1", [node.member()], 1, state="new", name="init.json", token=node.new_token(1))
             say(" ".join(shlex.quote(c) for c in node.run_cmd("init.json", node.name + "-init", isolated=True)))
             say("# then, inside that container: etcdctl user add root, user grant-role root root, put %s, auth enable" % KEY_GEN)
         elif first:
             say("# first, on the peer: etcdctl member add %s --learner --peer-urls=%s" % (node.member(), url(st["advertise"], st["peer_port"])))
         say(" ".join(shlex.quote(c) for c in node.run_cmd()))
-        if first:
-            shutil.rmtree(node.conf, ignore_errors=True)
         return 0
     t0 = time.monotonic()
     if node.running():
@@ -764,7 +829,6 @@ def cmd_up(args):
         return 0 if me else 1
     if first and st["role"] == "lead":
         init_lead(node, args)
-        node.run("rm", "-f", node.name)
         node.start()
         f = wait_member(node, args.start_timeout, "lead")
         st["cluster_id"] = f["cluster_id"]
@@ -937,6 +1001,115 @@ def canary(node, lead_where, follow_where, timeout):
     return (el * 1000 if ok else None), one
 
 
+# ---------------------------------------------------------------- read-only monitoring
+
+METRIC_HELP = {
+    "lag_entries": "Lead Raft index minus learner applied index, floored at zero.",
+    "local_lead": "Whether this node is the voting member.",
+    "certificate_expiration_timestamp_seconds": "Earliest local certificate expiration in Unix seconds.",
+}
+
+
+def gauge(name, description):
+    print("# HELP %s %s" % (name, description))
+    print("# TYPE %s gauge" % name)
+
+
+def check_result(args, nodes, reasons, **metrics):
+    """Only fixed identifiers and numeric measurements may cross this boundary."""
+    tool = "etcdduet"
+    reasons = sorted(set(reasons))
+    healthy = not reasons and all(nodes.values())
+    if args.json:
+        print(json.dumps({"schema": 1, "tool": tool, "healthy": healthy, "nodes": nodes,
+                          "reasons": reasons, "metrics": metrics}, sort_keys=True))
+    elif args.prometheus:
+        gauge("duet_healthy", "Whether both probes passed all configured replication checks.")
+        print('duet_healthy{tool="%s"} %d' % (tool, healthy))
+        gauge("duet_node_up", "Whether the node answered the read-only probe.")
+        for node, up in sorted(nodes.items()):
+            print('duet_node_up{tool="%s",node="%s"} %d' % (tool, node, up))
+        if reasons:
+            gauge("duet_fault", "An active fault reported by the replication check.")
+        for reason in reasons:
+            print('duet_fault{tool="%s",reason="%s"} 1' % (tool, reason))
+        for key, value in sorted(metrics.items()):
+            name = "duet_%s_%s" % (tool, key)
+            gauge(name, METRIC_HELP[key])
+            print("%s %s" % (name, value))
+    else:
+        print("HEALTHY" if healthy else "DEGRADED " + " ".join(reasons))
+        if metrics:
+            print(" ".join("%s=%s" % item for item in sorted(metrics.items())))
+    return 0 if healthy else 1
+
+
+def check_limit(value):
+    if not re.fullmatch(r"[0-9]{1,18}", value):
+        raise argparse.ArgumentTypeError("expected a nonnegative integer of at most 18 digits")
+    return int(value)
+
+
+def check_endpoint(node, where, timeout):
+    try:
+        # Never start a helper container from a monitoring task, even if the
+        # local node stops between the two requests.
+        f = facts(node, where, timeout=timeout, via=node.name, grace=1)
+        if f["member_id"] and f["cluster_id"] != "0" and f["raft_index"] and f["applied"]:
+            return f
+    except (EtcdError, OSError, ValueError, TypeError, AttributeError, KeyError):
+        pass
+    return None
+
+
+def cmd_check(args):
+    nodes = {"local": False, "peer": False}
+    try:
+        node = Node(args, need_state=False)
+        if not isinstance(node.st, dict) or not node.st.get("initialised"):
+            return check_result(args, nodes, ["state_unavailable"])
+    except (OSError, ValueError, TypeError):
+        return check_result(args, nodes, ["state_unavailable"])
+    me, peer = both(check_endpoint, node, args.timeout)
+    nodes.update(local=bool(me), peer=bool(peer))
+    faults = [side + "_unavailable" for side, up in nodes.items() if not up]
+    metrics = {}
+    expiry = [cert_end(os.path.join(node.mnt, name)) for name in TLS_FILES if name.endswith(".crt")]
+    if all(expiry):
+        metrics["certificate_expiration_timestamp_seconds"] = int(min(expiry))
+        if min(expiry) - time.time() <= 30 * 86400:
+            faults.append("certificate_expiring")
+    else:
+        faults.append("certificate_unreadable")
+    if me and peer:
+        metrics["local_lead"] = int(me["role"] == "lead")
+        if me["errors"] or peer["errors"]:
+            faults.append("endpoint_error")
+        if me["cluster_id"] != peer["cluster_id"]:
+            faults.append("cluster_mismatch")
+        elif me["member_id"] == peer["member_id"]:
+            faults.append("node_identity")
+        elif {me["role"], peer["role"]} != {"lead", "follow"}:
+            faults.append("invalid_roles")
+        else:
+            lead, follow = (me, peer) if me["role"] == "lead" else (peer, me)
+            if follow["leader"] != lead["member_id"] or follow["term"] != lead["term"]:
+                faults.append("leader_mismatch")
+            lag = max(0, lead["raft_index"] - follow["applied"])
+            metrics["lag_entries"] = lag
+            if args.max_lag_entries is not None and lag > args.max_lag_entries:
+                faults.append("lag_exceeded")
+            try:
+                side = "local" if me is lead else "peer"
+                members_now = node.ctl(side, "member", "list", via=node.name, timeout=args.timeout, grace=1)
+                got = {(int(m["ID"]), bool(m.get("isLearner"))) for m in members_now["members"]}
+                if got != {(lead["member_id"], False), (follow["member_id"], True)}:
+                    faults.append("membership_mismatch")
+            except (EtcdError, OSError, ValueError, TypeError, KeyError, AttributeError):
+                faults.append("membership_unavailable")
+    return check_result(args, nodes, faults, **metrics)
+
+
 def cmd_status(args):
     node = Node(args)
     st = node.st
@@ -970,7 +1143,9 @@ def cmd_status(args):
         out["generation"] = rec_me.get("gen")
     lead_w = follow_w = None
     if me and peer:
-        if me["cluster_id"] != peer["cluster_id"]:
+        if me["member_id"] == peer["member_id"] and me["cluster_id"] == peer["cluster_id"]:
+            row("members", "the local and peer endpoints both address the same member", False)
+        elif me["cluster_id"] != peer["cluster_id"]:
             row("clusters", "TWO CLUSTERS: this node is in %s, the peer in %s. Nothing is replicated. Choose the node "
                             "whose data you give up and run `etcdduet rejoin` there" % (me["cluster_id"], peer["cluster_id"]), False)
         elif me["role"] == "voter" or peer["role"] == "voter":
@@ -980,6 +1155,8 @@ def cmd_status(args):
             lead_w, follow_w = "local", "peer"
         elif me["role"] == "follow" and peer["role"] == "lead":
             lead_w, follow_w = "peer", "local"
+        else:
+            row("members", "expected one lead and one follow", False)
     for f in (me, peer):
         if f and f["errors"]:
             row("etcd reports", "; ".join(f["errors"]), False)
@@ -1454,7 +1631,6 @@ def cmd_salvage(args):
     cfg.update({"data-dir": "%s/%s" % (DATA, d), "initial-cluster-state": "existing",
                 "initial-cluster": "%s=%s" % (node.member(), url(st["advertise"], st["peer_port"]))})
     write_private(os.path.join(node.mnt, "salvage.json"), json.dumps(cfg, indent=1, sort_keys=True) + "\n")
-    node.run("rm", "-f", name)
     p = subprocess.run(node.run_cmd("salvage.json", name, isolated=True), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if p.returncode != 0:
         die("could not start the scratch container: %s" % why(p), 1)
@@ -1494,7 +1670,113 @@ def try_facts_via(node, via):
 
 # ---------------------------------------------------------------- backup, ctl
 
+def snapshot_checksum(path):
+    """Verify the 32-byte SHA-256 trailer of an etcdctl snapshot, in bounded memory."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        remaining = os.fstat(f.fileno()).st_size - h.digest_size
+        if remaining <= 0:
+            raise ValueError("snapshot is empty or truncated")
+        while remaining:
+            chunk = f.read(min(remaining, 1 << 20))
+            if not chunk:
+                raise ValueError("snapshot ended early")
+            h.update(chunk)
+            remaining -= len(chunk)
+        if not secrets.compare_digest(h.digest(), f.read(h.digest_size + 1)):
+            raise ValueError("snapshot checksum mismatch or missing trailer")
+    return h.hexdigest()
+
+
+def test_restore(rt, image, path):
+    """Restore into an anonymous volume, then read the restored backend, without a live member."""
+    if not image or image.startswith("-") or any(c.isspace() for c in image):
+        raise ValueError("expected a local etcd image name")
+
+    def run(*cmd, **kwargs):
+        p = subprocess.run([rt] + list(cmd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=kwargs.get("timeout", 3600))
+        if p.returncode:
+            raise ValueError("%s %s: %s" % (rt, cmd[0], why(p)))
+        return p.stdout
+
+    @contextlib.contextmanager
+    def scratch(mount, operation, db, *args):
+        cid = run("create", "--network=none", "--pull=never", "--label", "etcdduet.restore-test=true",
+                  *mount, "--entrypoint", "etcdutl", image, "snapshot", operation, db, *args,
+                  timeout=60).decode().strip()
+        if not re.fullmatch("[0-9a-f]{64}", cid):
+            raise ValueError("runtime did not return a container ID")
+        try:
+            yield cid
+        finally:
+            # Delete only the returned ID and its anonymous volume, even on restore failure.
+            try:
+                run("rm", "-f", "-v", cid, timeout=60)
+            except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+                raise ValueError("remove scratch container %s and its volume: %s" % (cid, e))
+
+    with scratch(("-v", "/drill"), "restore", "/snapshot.db", "--data-dir", "/drill/db") as restore:
+        run("cp", path, restore + ":/snapshot.db")
+        run("start", "-a", restore)
+        with scratch(("--volumes-from", restore + ":ro"), "status",
+                     "/drill/db/member/snap/db", "-w", "json") as reader:
+            info = json.loads(run("start", "-a", reader).decode())
+            if not isinstance(info, dict) or not all(type(info.get(k)) is int and info[k] >= 0
+                                                     for k in ("revision", "totalKey")):
+                raise ValueError("invalid status of the restored database")
+            return info
+
+
+def cmd_verify_backup(args):
+    path = os.path.realpath(os.path.expanduser(args.file))
+    try:
+        if not os.path.isfile(path):
+            raise ValueError("expected a regular snapshot file")
+        digest = snapshot_checksum(path)
+    except (OSError, ValueError) as e:
+        die("cannot verify backup: %s" % e, 1)
+    say("checksum ok: sha256 %s (snapshot payload)" % digest)
+    if args.restore_test:
+        try:
+            info = test_restore(args.runtime, args.image, path)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+            die("restore test failed: %s" % e, 1)
+        say("restore ok: revision %d, %d %s (isolated backend removed)"
+            % (info["revision"], info["totalKey"], "key" if info["totalKey"] == 1 else "keys"))
+    return 0
+
+
+def publish_backup(node, inside, dest, replace):
+    """Stage under a private directory on the target filesystem before publication."""
+    parent = os.path.dirname(dest)
+    with tempfile.TemporaryDirectory(dir=parent, prefix=".etcdduet-") as stage:
+        tmp = os.path.join(stage, "snapshot.db")
+        p = node.run("cp", "%s:%s" % (node.name, inside), tmp, timeout=3600)
+        if p.returncode:
+            raise ValueError("snapshot copy failed: %s" % why(p))
+        os.chmod(tmp, 0o600)
+        snapshot_checksum(tmp)
+        with open(tmp, "rb") as f:
+            os.fsync(f.fileno())
+        if replace:
+            os.replace(tmp, dest)
+        else:
+            os.link(tmp, dest)  # no check-then-overwrite race with another writer
+        directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+
 def cmd_backup(args):
+    if args.replace and not args.to:
+        die("--replace requires --to")
+    if args.to:
+        to = os.path.abspath(os.path.expanduser(args.to))
+        if os.path.lexists(to) and not args.replace:
+            die("%s exists. Use a new path or --replace to replace it after verification." % to, 1)
     node = Node(args)
     if not node.running():
         die("container %s is not running" % node.name, 1)
@@ -1510,13 +1792,10 @@ def cmd_backup(args):
     info = json.loads(p.stdout.decode())
     where = "%s in the data volume %s" % (inside, node.st["data"])
     if args.to:
-        to = os.path.abspath(os.path.expanduser(args.to))
-        fd = os.open(to, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)     # exists with mode 0600 before any byte arrives
-        os.close(fd)
-        p = node.run("cp", "%s:%s" % (node.name, inside), to)
-        if p.returncode != 0:
-            die("could not copy the snapshot to %s: %s" % (to, why(p)), 1)
-        os.chmod(to, 0o600)
+        try:
+            publish_backup(node, inside, to, args.replace)
+        except (ValueError, OSError, subprocess.TimeoutExpired) as e:
+            die("could not publish the snapshot to %s: %s" % (to, e), 1)
         where = "%s (%s)" % (to, size(os.path.getsize(to)))
     say("backup: revision %s, %s keys, hash %s, %s, in %.0f ms: %s"
         % (info.get("revision"), info.get("totalKey"), info.get("hash"), size(int(info.get("totalSize", 0))), (time.monotonic() - t0) * 1000, where))
@@ -1555,18 +1834,19 @@ def cmd_quadlet(args):
              "ExecStartPost=-%s settle --name %s --conf %s --runtime podman --wait 120" % (me, shlex.quote(node.name), shlex.quote(node.conf)),
              "Restart=on-failure", "RestartSec=30", "TimeoutStartSec=300", "TimeoutStopSec=60", "",
              "[Install]", "WantedBy=default.target", ""]
+    if any("\n" in line or "\r" in line for line in unit):
+        die("a stored setting spans multiple lines. Check the node configuration")
     text = "\n".join(unit)
     path = os.path.join(out, node.name + ".container")
     if args.dry_run:
         say("# %s\n%s" % (path, text))
         return 0
     os.makedirs(out, exist_ok=True)
-    with open(path, "w") as f:
-        f.write(text)
+    write_private(path, text)
     say("wrote %s" % path)
     say("next: etcdduet down --name %s && systemctl --user daemon-reload && systemctl --user start %s.service" % (node.name, node.name))
     say("promote and rejoin restart the container themselves with `podman`; stop the unit first when you use them,")
-    say("and start it again afterwards. (This unit has not been run by the author: see the README, \"Not measured\".)")
+    say("and start it again afterwards.")
     return 0
 
 
@@ -1693,6 +1973,28 @@ def cmd_version(args):
     return 0
 
 
+@contextlib.contextmanager
+def operation_lock(name):
+    """Serialize local operators. Keep the inode so waiters always lock the same file."""
+    directory = os.path.expanduser("~/.cache/etcdduet/locks")
+    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        fd = os.open(os.path.join(directory, digest), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError as e:
+        die("cannot open the operation lock: %s" % e, 1)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            die("busy: another local operation holds this lock. Check its outcome before retrying.", 1)
+        except OSError as e:
+            die("cannot acquire the operation lock: %s" % e, 1)
+        yield
+    finally:
+        os.close(fd)
+
+
 def main():
     ap = argparse.ArgumentParser(prog="etcdduet", description=__doc__.split("\n\n")[0])
     ap.add_argument("--version", action="version", version="etcdduet " + VERSION)
@@ -1753,6 +2055,16 @@ def main():
     p.add_argument("--wait-peer", type=float, default=0, help="seconds to keep asking an unreachable peer (default 0)")
     p.set_defaults(fn=cmd_guard)
 
+    p = sub.add_parser("check", help="read-only replication health for monitoring (no canary writes)")
+    node(p)
+    fmt = p.add_mutually_exclusive_group()
+    fmt.add_argument("--json", action="store_true", help="one machine-readable report")
+    fmt.add_argument("--prometheus", action="store_true", help="Prometheus text format, including on failure")
+    p.add_argument("--timeout", type=int, default=5, metavar="S", help="timeout per probe in seconds (default 5)")
+    p.add_argument("--max-lag-entries", type=check_limit, default=None, metavar="N",
+                   help="fail above this committed-to-applied Raft gap, entries (no limit by default)")
+    p.set_defaults(fn=cmd_check)
+
     p = sub.add_parser("status", help="roles, generation, how far the follow is behind, and a marker write")
     node(p)
     p.add_argument("--timeout", type=float, default=5, help="seconds to wait for the marker (default 5)")
@@ -1805,7 +2117,15 @@ def main():
     p = sub.add_parser("backup", help="take a snapshot of this node and check it with etcdutl")
     node(p)
     p.add_argument("--to", help="copy the snapshot to this file on the host (mode 0600)")
+    p.add_argument("--replace", action="store_true", help="replace --to atomically after the new copy verifies")
     p.set_defaults(fn=cmd_backup)
+
+    p = sub.add_parser("verify-backup", help="check an etcdctl snapshot's SHA-256 trailer offline, without a runtime")
+    p.add_argument("file", help="a snapshot made by backup --to or etcdctl snapshot save")
+    p.add_argument("--restore-test", action="store_true", help="also restore and inspect a disposable backend without networking")
+    p.add_argument("--image", default=image, help="local etcd image for --restore-test (no pull)")
+    runtime(p)
+    p.set_defaults(fn=cmd_verify_backup)
 
     p = sub.add_parser("ctl", help="etcdctl on this node as root: etcdduet ctl -- member list")
     node(p)
@@ -1837,10 +2157,23 @@ def main():
     p.set_defaults(fn=cmd_version)
 
     args = ap.parse_args()
+    if args.cmd == "quadlet":
+        for value in vars(args).values():
+            for arg in value if isinstance(value, list) else (value,):
+                if isinstance(arg, str) and ("\r" in arg or "\n" in arg):
+                    ap.error("Quadlet arguments must fit on a single line")
+    if hasattr(args, "name") and not NAME_RE.fullmatch(args.name):
+        ap.error("--name must be a container name")
+    if args.cmd == "check" and not 1 <= args.timeout <= 999:
+        ap.error("check: --timeout must be between 1 and 999 seconds")
     if not args.cmd:
         ap.print_help()
         return 2
     try:
+        if args.cmd in ("up", "down", "quadlet", "status", "promote", "switch", "rejoin", "backup", "salvage", "settle", "guard") and not getattr(args, "dry_run", False):
+            key = args.name
+            with operation_lock(key):
+                return args.fn(args)
         return args.fn(args)
     except EtcdError as e:
         die(str(e))
