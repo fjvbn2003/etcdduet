@@ -238,6 +238,16 @@ class Node:
         the helper containers of this tool mount the same directories while the node is running."""
         return "z" if self.rt == "podman" and sys.platform.startswith("linux") else ""
 
+    def container_user(self):
+        """Keep generation directories and snapshots accessible to the service account."""
+        if "host_user" not in self.st:
+            return []
+        user = self.st["host_user"]
+        if (self.rt != "docker" or not self.st["data"].startswith("/") or not isinstance(user, str)
+                or not re.fullmatch(r"[1-9][0-9]*:[0-9]+", user)):
+            die("invalid host user. This setting requires Docker and a host directory.", 1)
+        return ["--user", user]
+
     def mounts(self, data=True, rw_conf=False):
         z = self.z()
         m = ["-v", "%s:%s:%s" % (self.mnt, CONF, ",".join(x for x in ("rw" if rw_conf else "ro", z) if x))]
@@ -265,7 +275,7 @@ class Node:
 
     def run_cmd(self, config="etcd.json", name=None, isolated=False):
         """The command that creates the node's container. No restart policy: a restart must pass `guard` first."""
-        cmd = [self.rt, "run", "-d", "--name", name or self.name, "--stop-timeout", "30"] + self.log_opts()
+        cmd = [self.rt, "run", "-d", "--name", name or self.name, "--stop-timeout", "30"] + self.container_user() + self.log_opts()
         if isolated:
             cmd += ["--network", "none"]
         else:
@@ -298,7 +308,7 @@ class Node:
             return [self.rt, "exec", "-i", "-e", "ETCDCTL_ENDPOINTS=" + self.endpoint(where), via] + base + list(argv)
         if where == "local":
             raise EtcdError("this node", "container %s is not running" % self.name)
-        return ([self.rt, "run", "--rm", "-i"] + self.helper_nets() + self.mounts(data=False) + self.ctl_env(self.endpoint(where))
+        return ([self.rt, "run", "--rm", "-i"] + self.container_user() + self.helper_nets() + self.mounts(data=False) + self.ctl_env(self.endpoint(where))
                 + [self.st["image"]] + base + list(argv))
 
     def ctl(self, where, *argv, **kw):
@@ -331,7 +341,7 @@ class Node:
 
     def util(self, *argv, **kw):
         """Run etcdutl on the data volume in a throwaway container. Returns the CompletedProcess."""
-        cmd = [self.rt, "run", "--rm", "--network", "none"] + self.mounts() + [self.st["image"], "etcdutl"] + list(argv)
+        cmd = [self.rt, "run", "--rm", "--network", "none"] + self.container_user() + self.mounts() + [self.st["image"], "etcdutl"] + list(argv)
         return subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               timeout=kw.get("timeout", 600))
 
@@ -612,6 +622,8 @@ def setup(args):
             die("--%s %r is not a host name or address" % (opt, getattr(args, opt)))
     if args.peer == args.advertise:
         die("--peer and --advertise are the same address")
+    if args.host_user and (node.rt != "docker" or not (args.data or "").startswith("/") or os.geteuid() == 0):
+        die("--host-user requires a non-root caller, Docker and an absolute --data host directory")
     b = read_bundle(args.secret_file)
     missing = [h for h in (args.advertise, args.peer) if h not in b["hosts"]]
     if missing:
@@ -647,6 +659,8 @@ def setup(args):
                "publish": args.publish or ["%d:%d" % (args.client_port, CPORT), "%d:%d" % (args.peer_port, PPORT)],
                "etcd_options": opts, "cluster": b["cluster"], "gen": 0, "dir": "", "dirs": [], "initialised": False,
                "had_follower": False, "when_peer_unreachable": args.when_peer_unreachable or "refuse"}
+    if args.host_user:
+        node.st["host_user"] = "%d:%d" % (os.geteuid(), os.getegid())
     return node
 
 
@@ -806,6 +820,8 @@ def cmd_up(args):
     node = setup(args) if first else probe
     st = node.st
     if not first:
+        if args.host_user and st.get("host_user") != "%d:%d" % (os.geteuid(), os.getegid()):
+            die("--host-user may only be chosen on first setup. Inspect data ownership before migration.", 1)
         if args.when_peer_unreachable and not args.dry_run:
             st["when_peer_unreachable"] = args.when_peer_unreachable
             node.save()
@@ -1867,6 +1883,8 @@ def cmd_quadlet(args):
     node = Node(args)
     st = node.st
     out = os.path.expanduser(args.out)
+    if "host_user" in st:
+        die("this node uses --host-user with Docker. Quadlet requires a separate Podman setup.", 1)
     me = shlex.quote(os.path.abspath(__file__))
     unit = ["# written by etcdduet %s" % VERSION, "[Unit]", "Description=etcdduet node (etcd, peer %s)" % st["peer"],
             "Wants=network-online.target", "After=network-online.target", "",
@@ -2073,6 +2091,8 @@ def main():
     p.add_argument("--advertise", help="first start only: address or name at which the other server reaches this one")
     p.add_argument("--peer", help="first start only: the other server's address or name")
     p.add_argument("--secret-file", help="first start only: the file written by `etcdduet secret`")
+    p.add_argument("--host-user", action="store_true",
+                   help="first start only, rootful Docker with a host directory: run as this user's UID and GID")
     p.add_argument("--data", help="first start only: named volume or absolute host directory for the data (default: etcdduet-data)")
     p.add_argument("--image", default=image)
     p.add_argument("--client-port", type=int, default=CPORT, help="port of both nodes for clients (default 2379)")

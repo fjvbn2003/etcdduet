@@ -68,14 +68,27 @@ node_opts() { # the options that describe node a|b on the rig
   local n=$1 port ip pip link lan pport data
   if [ "$n" = a ]; then port=$PA ip=$IP_A pip=$IP_B pport=$PB; else port=$PB ip=$IP_B pip=$IP_A pport=$PA; fi
   # RIG_DATA=host: a directory of the host instead of a named volume
-  if [ "${RIG_DATA:-}" = host ]; then data=$WORK/data-$n; else data=${RIG}-$n-data; fi
+  local ownership=
+  if [ "${RIG_DATA:-}" = host ]; then
+    data=$WORK/data-$n
+    # A rootful Linux Docker daemon would otherwise leave mode 0700
+    # directories owned by root inside an unprivileged checkout.
+    if [ "$CT" = docker ] && [ "$(uname -s)" = Linux ] && [ "$(id -u)" != 0 ]; then
+      case "$($CT info --format '{{json .SecurityOptions}}')" in
+        *rootless*|*userns*) ;;
+        *) ownership=--host-user ;;
+      esac
+    fi
+  else
+    data=${RIG}-$n-data
+  fi
   # podman and docker spell "this network, this address" differently
   if [ "$CT" = docker ]; then link="name=${RIG}-link,ip=$ip"; else link="${RIG}-link:ip=$ip"; fi
   # With Docker the node's own network is given the higher gateway priority, so that the published ports do not
   # hang on the link network. That alone was not enough (docs/scenarios.md, "A note on the rig"): the link
   # network is also created --internal in rig_nets.
   if [ "$CT" = docker ]; then lan="name=${RIG}-lan-$n,gw-priority=1"; else lan="${RIG}-lan-$n"; fi
-  echo "--advertise $ip --peer $pip --secret-file $WORK/secret --data $data --network $lan --network $link --publish 127.0.0.1:$port:2379 --publish 127.0.0.1:$((port + 1)):2380 --peer-probe 127.0.0.1:$((pport + 1)) $UP_EXTRA"
+  echo "--advertise $ip --peer $pip --secret-file $WORK/secret --data $data $ownership --network $lan --network $link --publish 127.0.0.1:$port:2379 --publish 127.0.0.1:$((port + 1)):2380 --peer-probe 127.0.0.1:$((pport + 1)) $UP_EXTRA"
 }
 # node_up a|b lead|follow [more options]: the real `etcdduet up`
 node_up() { local n=$1 r=$2 o; shift 2; read -ra o <<< "$(node_opts "$n")"; $E up --name "${RIG}-$n" --conf "$WORK/conf-$n" --role "$r" "${o[@]}" "$@"; }

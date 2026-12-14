@@ -33,12 +33,8 @@ done
 mkdir -p "$units" || exit 1
 
 cleanup() {
-  local result=$? item
-  for item in "${nodes[@]}"; do
-    systemctl --user stop "$item.service" >/dev/null 2>&1
-    rm -f "$units/$item.container"
-  done
-  systemctl --user daemon-reload
+  local result=$?
+  python3 test/sandbox.py detach "$WORK" "$$" || exit 1
   rig_down
   finish_sandbox || result=1
   exit "$result"
@@ -50,8 +46,8 @@ rig_up || fail "initial setup"
 move_node() {
   local cmd=$1 name=$2
   echo "Starting $name with systemd"
-  "$cmd" down && "$cmd" quadlet --out "$units" || return 1
-  systemctl --user daemon-reload || return 1
+  "$cmd" down && "$cmd" quadlet --out "$WORK/quadlet" || return 1
+  python3 test/sandbox.py link "$WORK" "$$" "$name" || return 1
   systemctl --user start "$name.service" || return 1
   wait_healthy
 }

@@ -124,6 +124,17 @@ the server ([e19](docs/scenarios.md#e19)).
 The whole sequence, including applications, reboots, `promote` and `rejoin`,
 is in [examples/README.md](examples/README.md).
 
+### Running Docker as the directory owner
+
+For a **new** pair on local Linux Docker with a rootful daemon and no user
+namespace remapping, add `--data /srv/etcdduet --host-user` to each initial
+`up`. Use a dedicated service account with a private directory on each host.
+The node records its numeric UID and GID for subsequent starts, snapshots
+and recovery helpers. Scenario `e20` checks role changes and cleanup under
+that same account. Named volumes, rootless engines and Quadlet use the
+existing defaults. Changing owners on an existing data directory requires
+a separate migration and a verified backup.
+
 ## Monitor an existing pair
 
 Use `check` for periodic, read-only monitoring of membership, Raft progress and certificate expiry.

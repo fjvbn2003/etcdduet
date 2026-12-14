@@ -390,5 +390,39 @@ class UnitSettings(unittest.TestCase):
             self.assertFalse(list(Path(home).iterdir()))
 
 
+class DockerBindMount(unittest.TestCase):
+    def node(self, user="1010:1011", data="/srv/test-data", runtime="docker"):
+        n = object.__new__(tool["Node"])
+        n.name = "test"
+        n.rt = runtime
+        n.mnt = "/test/fixtures"
+        n.st = dict(image="etcd", data=data, publish=[], network=[], host_user=user,
+                    peer="node-a", client_port=2379)
+        n._logdrv = "none"
+        n._running = False
+        return n
+
+    def test_server_initial_learner_offline_ctl_and_restore_share_identity(self):
+        n = self.node()
+        with mock.patch.object(subprocess, "run") as run:
+            n.util("snapshot", "status", "/test")
+        for cmd in (n.run_cmd(), n.run_cmd(isolated=True), n.ctl_argv("peer", ["member", "list"], 2),
+                    run.call_args[0][0]):
+            self.assertEqual(cmd.count("--user"), 1)
+            self.assertEqual(cmd[cmd.index("--user") + 1], "1010:1011")
+            self.assertLess(cmd.index("--user"), cmd.index("etcd"))
+
+    def test_previous_setups_keep_their_existing_identity(self):
+        n = self.node()
+        del n.st["host_user"]
+        self.assertNotIn("--user", n.run_cmd())
+
+    def test_invalid_identity_and_unsupported_mount_cannot_start(self):
+        for args in (dict(user="root"), dict(user="1:2 --other"), dict(user="0:0"),
+                     dict(runtime="podman"), dict(data="named-volume")):
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                self.node(**args).run_cmd()
+
+
 if __name__ == "__main__":
     unittest.main()

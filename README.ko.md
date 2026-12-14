@@ -121,6 +121,16 @@ etcdduet-bundle.tar` 로 묶고 서버에서 `etcdduet load --in etcdduet-bundle
 애플리케이션 연결, 재부팅, `promote`, `rejoin` 까지 포함한 전체 순서는
 [examples/README.md](examples/README.md) 에 있습니다.
 
+### Docker에서 디렉터리 소유자 권한으로 실행하기
+
+로컬 Linux에서 사용자 네임스페이스 매핑 없이 root 권한의 Docker 데몬을 쓴다면
+**새 노드의 첫 `up`**에 `--data /srv/etcdduet --host-user`를 추가할 수 있습니다.
+각 호스트에서 전용 서비스 계정과 이 계정만 접근하는 디렉터리를 사용하세요.
+재시작, 스냅샷, 복구 시에도 저장된 UID와 GID를 사용합니다. `e20`은 같은
+계정으로 역할 전환과 파일 정리를 확인합니다. 이름 있는 볼륨, 루트리스 엔진,
+Quadlet은 기존 기본값을 따릅니다. 기존 데이터의 소유권 변경은 검증된
+백업을 준비한 후 별도 이전 작업으로 진행하세요.
+
 ## 운영 상태 확인
 
 설정이 끝나면 주기적인 점검에는 읽기 전용 `check`를 사용합니다.

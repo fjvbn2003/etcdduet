@@ -638,7 +638,7 @@ e20() { echo "== e20 the data in a directory of the host instead of a named volu
   echo "  directories on the host afterwards: A: $(ls "$WORK/data-a" | tr '\n' ' ') B: $(ls "$WORK/data-b" | tr '\n' ' ')"
   out=$(Eb backup 2>&1); rc=$?; [ $rc = 0 ] && ok "$(echo "$out" | head -1 | sed "s|$WORK|.work|g")" || bad "backup (rc=$rc): $out"
   rig_down
-  [ -e "$WORK/data-a" ] && echo "  note  $WORK/data-a could not be removed by this user (files owned by the container's root?)"
+  [ ! -e "$WORK/data-a" ] && [ ! -e "$WORK/data-b" ] && ok "the caller removed both host trees" || bad "host tree cleanup"
 }
 
 K_GEN=__etcdduet__/gen

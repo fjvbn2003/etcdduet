@@ -7,6 +7,11 @@ While the version is 0.x, any release may change commands, options or output.
 
 ## [Unreleased]
 
+- Add `up --host-user` for local Docker data directories. Run both etcd and
+  its recovery helpers as the same non-root UID and GID.
+- Check that the host-directory scenario removes its own files. Track generated
+  Quadlets through private links and release only the units owned by a test.
+
 - Isolate test containers, volumes, networks and files by run. `make clean`
   lists runs. Use `make clean RUN=<run-id>` to remove one inactive run.
 - Use a temporary image tag for the offline restore drill. Preserve existing tags.
