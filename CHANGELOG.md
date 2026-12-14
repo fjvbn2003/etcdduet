@@ -9,11 +9,10 @@ While the version is 0.x, any release may change commands, options or output.
 
 Nothing yet.
 
-## [0.1.0] - not tagged yet
+## [0.1.0] - 2026-12-14
 
-The first version. As of 2026-12-11 the code and the measurements below are
-complete and the repository has not been published. The tag `v0.1.0` will be
-made on the day it is published, and this heading then gets that date.
+The first version. The repository was published on 2026-12-14 (local time,
+UTC+9).
 
 ### Added
 
@@ -65,7 +64,7 @@ made on the day it is published, and this heading then gets that date.
   application's side of the tests). Every run prints the tool version, the
   host, the runtime, the image id and digest and the etcd version at its top.
 - `Makefile` (`make lint`, `make test`, `make explore`, `make clean`) and a
-  CI workflow that has never run.
+  CI workflow (lint, and the scenarios with Docker and with Podman).
 
 ### Fixed after the first CI run (2026-12-12)
 
