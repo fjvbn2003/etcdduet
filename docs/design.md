@@ -354,6 +354,22 @@ connected ("etcdserver: unhealthy cluster") and while a learner is behind
 ("can only promote a learner member which is in sync with leader"). `switch`
 waits for both, up to `--timeout`.
 
+### Identity checks during an operator switch
+
+Before writing intent, `switch` checks for two distinct member IDs, a single
+cluster, one agreed leader, no endpoint alarms and an exact membership list.
+An extra member or a stale endpoint stops the operation. During a transfer
+both voters must report the requested leader in the same Raft term and
+retain the original cluster and member IDs. A second membership read
+confirms that the two expected IDs are both voters before the generation
+record and local state change.
+
+If the leadership transfer reply is lost, the command checks those same
+conditions without repeating the RPC. A timeout or identity change stops
+the switch. Inspect both members before explicitly resuming. The timeout
+limits polling for each phase. Individual container and etcdctl calls have
+their own limits. No monitoring or startup command initiates a switch.
+
 ### A switch that stopped half way, and the other node is gone
 
 If the cluster has two voting members and one of them is lost for good, no

@@ -1417,6 +1417,48 @@ def cmd_verify(args):
 
 # ---------------------------------------------------------------- switch
 
+def switch_pair(node, me, peer):
+    """Confirm the exact two identities before the operator's first write."""
+    ids = {me["member_id"], peer["member_id"]}
+    if not me["cluster_id"] or me["cluster_id"] == "0" or 0 in ids or len(ids) != 2:
+        raise EtcdError("switch", "expected two distinct members of one known cluster")
+    if (me["errors"] or peer["errors"] or me["leader"] not in ids or me["leader"] != peer["leader"]
+            or me["is_leader"] == peer["is_leader"] or (me["learner"] and me["is_leader"])
+            or (peer["learner"] and peer["is_leader"])):
+        raise EtcdError("switch", "both endpoints must agree on one leader and report no alarms")
+    leader = "local" if me["is_leader"] else "peer"
+    listing = members(node, leader)
+    expected = {(m["member_id"], m["learner"]) for m in (me, peer)}
+    if len(listing) != 2 or {(m["id"], m["learner"]) for m in listing} != expected:
+        raise EtcdError("switch", "membership differs from the two endpoints. Inspect both nodes before retrying")
+
+
+def confirm_transfer(node, me, peer, seconds, transfer_error):
+    """Resolve a lost reply by observation only. Do not repeat the transfer."""
+    def agreed():
+        try:
+            left, right = both(facts, node)
+        except EtcdError:
+            return False
+        for previous, current in ((me, left), (peer, right)):
+            if (current["cluster_id"] != previous["cluster_id"]
+                    or current["member_id"] != previous["member_id"] or current["errors"]):
+                raise EtcdError("switch", "member identity changed or an endpoint reports an alarm")
+        return (not left["learner"] and not right["learner"]
+                and left["leader"] == right["leader"] == me["member_id"]
+                and left["term"] == right["term"] and left["term"] > 0)
+
+    ok, _ = wait_for(agreed, seconds, 0.1)
+    if not ok:
+        detail = " (%s)" % transfer_error if transfer_error else ""
+        raise EtcdError("switch", "the two voters did not confirm local leadership in the same term within %g s%s"
+                        % (seconds, detail))
+    listing = members(node, "local")
+    if len(listing) != 2 or any(m["learner"] for m in listing) or {m["id"] for m in listing} != {
+            me["member_id"], peer["member_id"]}:
+        raise EtcdError("switch", "membership changed before removing the old lead. Inspect both nodes")
+
+
 def cmd_switch(args):
     """Make the node this runs on the lead, without losing a write.
 
@@ -1438,6 +1480,10 @@ def cmd_switch(args):
         die("this node is the lead already. `switch` makes the node it runs on the lead: run it on %s." % st["peer"], 1)
     if not (me["is_leader"] or peer["is_leader"]):
         die("there is no lead to switch away from (this node: %s, peer: %s); see `etcdduet status`" % (me["role"], peer["role"]), 1)
+    try:
+        switch_pair(node, me, peer)
+    except EtcdError as e:
+        die(str(e), 1)
     leader_w = "local" if me["is_leader"] else "peer"
     rec = gen_record(node, leader_w)
     # a switch to this node that stopped half way has already written its generation
@@ -1466,11 +1512,14 @@ def cmd_switch(args):
         if me["learner"]:
             patiently("peer", "member", "promote", "%x" % me["member_id"])
         t2 = time.monotonic()
+        transfer_error = None
         if not me["is_leader"]:
-            node.ctl("peer", "move-leader", "%x" % me["member_id"], text=True)
-            ok, _ = wait_for(lambda: facts(node, "local")["is_leader"], args.timeout, 0.05)
-            if not ok:
-                die("the leadership did not move within %g s. Both nodes are voting members now; run `etcdduet switch` here again." % args.timeout, 1)
+            try:
+                node.ctl("peer", "move-leader", "%x" % me["member_id"], text=True)
+            except EtcdError as exc:
+                # A lost RPC response does not tell us whether the transfer committed.
+                transfer_error = exc
+        confirm_transfer(node, me, peer, args.timeout, transfer_error)
         t3 = time.monotonic()
         put_gen(node, "local", gen, node.member(), "switch")
         # From the next line on this node can be the only voting member. Its state file says "lead" before that is
@@ -2164,6 +2213,8 @@ def main():
                     ap.error("Quadlet arguments must fit on a single line")
     if hasattr(args, "name") and not NAME_RE.fullmatch(args.name):
         ap.error("--name must be a container name")
+    if args.cmd == "switch" and not 0 < args.timeout <= 3600:
+        ap.error("switch: --timeout must be positive and at most 3600 seconds")
     if args.cmd == "check" and not 1 <= args.timeout <= 999:
         ap.error("check: --timeout must be between 1 and 999 seconds")
     if not args.cmd:

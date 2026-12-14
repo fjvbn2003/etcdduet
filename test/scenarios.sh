@@ -418,9 +418,21 @@ e10() { echo "== e10 planned switch (always run on the node that takes over)"
   c=; f=b; l=a
   for i in 1 2 3 4; do
     sleep 6
-    if [ $f = b ]; then out=$(Eb switch 2>&1); else out=$(Ea switch 2>&1); fi
+    if [ "$f" = b ]; then out=$(Eb switch 2>&1); else out=$(Ea switch 2>&1); fi
+    rc=$?
+    if [ "$rc" != 0 ]; then
+      bad "switch $i to $f stopped (rc=$rc): $out"
+      Ea status 2>&1 | ind
+      return
+    fi
     c="$c $(echo "$out" | sed -n 's/^switched in \([0-9]*\) ms.*two voting members for \([0-9]*\) ms.*/\1(\2)/p')"
-    if [ $l = b ]; then Eb rejoin --yes >/dev/null 2>&1 || echo "  rejoin of B failed"; else Ea rejoin --yes >/dev/null 2>&1 || echo "  rejoin of A failed"; fi
+    if [ "$l" = b ]; then out=$(Eb rejoin --yes 2>&1); else out=$(Ea rejoin --yes 2>&1); fi
+    rc=$?
+    if [ "$rc" != 0 ]; then
+      bad "rejoin $i of $l stopped (rc=$rc): $out"
+      Ea status 2>&1 | ind
+      return
+    fi
     t=$f; f=$l; l=$t
   done
   echo "  time from the command until the old lead was removed, and in brackets how long there were two voting members (ms):$c"

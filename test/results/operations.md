@@ -56,3 +56,26 @@ The e01 scenario runs `verify-backup --restore-test` on an isolated copy.
 A real snapshot restored successfully on Docker and rootless Podman.
 A synthetic file with a matching SHA-256 trailer passed the trailer
 check and failed restoration. [Backup drill](../../docs/operations.md#drill-a-copied-backup).
+
+## Rolling reboot
+
+[Machine-readable observations and source hashes](rolling-reboot.json)
+
+On 2026-12-14 UTC we used two Rocky Linux 9.8 KubeVirt guests
+on separate workers, rootless Podman 5.8.2, SELinux enforcing and lingering
+user sessions. After moving the services to systemd with the generated units,
+we rebooted B and then A. We required a changed kernel boot ID for each
+restart and checked systemd, the read-only probe, both copies and `verify`.
+The writer was idle during each reboot.
+
+| Operation | Both read before the next write | Both read after |
+| --- | --- | --- |
+| Move to Quadlet | `v1` | `v2` |
+| Reboot B | `v2` | `v3` |
+| Reboot A | `v3` | `v4` |
+
+A stayed the sole voting member. B remained a learner. The lab issued no switch or promote command. In a separate Podman 4.9.3 drill we also moved both services to systemd and restarted each.
+
+These are orderly guest restarts with intact disks. They do not establish
+availability under load, safety after a simultaneous outage or recovery
+from lost storage. No role change is authorized by a restart.

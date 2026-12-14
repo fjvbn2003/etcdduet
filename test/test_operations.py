@@ -98,6 +98,88 @@ class CheckOutput(unittest.TestCase):
             self.assertEqual(self.probe(*options).returncode, 2)
 
 
+class ManualSwitch(unittest.TestCase):
+    """Never remove a member based on stale, partial or aliased status."""
+    def setUp(self):
+        self.cmd = tool["cmd_switch"]
+        self.node = mock.Mock()
+        self.node.running.return_value = True
+        self.node.st = {"peer": "b", "gen": 2, "role": "follow"}
+        self.node.member.return_value = "a"
+        self.args = argparse.Namespace(timeout=0.2)
+        self.me = dict(cluster_id="c", member_id=11, role="follow", learner=True,
+                       is_leader=False, leader=22, term=4, errors=[])
+        self.peer = dict(cluster_id="c", member_id=22, role="lead", learner=False,
+                         is_leader=True, leader=22, term=4, errors=[])
+        self.voters = [dict(id=11, learner=False), dict(id=22, learner=False)]
+        self.initial = [dict(id=11, learner=True), dict(id=22, learner=False)]
+        self.local = dict(self.me, learner=False, role="lead", is_leader=True, leader=11, term=5)
+        self.remote = dict(self.peer, role="voter", is_leader=False, leader=11, term=5)
+
+    def run_switch(self, reads, membership):
+        def sample(*args, **kwargs):
+            if len(reads)>1:
+                return reads.pop(0)
+            return reads[0]
+        def listing(*args, **kwargs):
+            if len(membership)>1:
+                return membership.pop(0)
+            return membership[0]
+        with mock.patch.dict(self.cmd.__globals__, {
+            "Node": lambda _: self.node,
+            "both": sample,
+            "members": listing,
+            "gen_record": lambda *args: {"gen":2,"lead":"b"},
+            "say": lambda *args: None,
+            "facts": lambda *args: self.local,
+        }), mock.patch("sys.stderr"):
+            return self.cmd(self.args)
+
+    def test_refuse_invalid_pair_before_recording_intent(self):
+        for bad, members in [
+            (dict(self.peer,member_id=11), self.initial),
+            (dict(self.peer,leader=0), self.initial),
+            (dict(self.peer,errors=["quota alarm"]), self.initial),
+            (self.peer, self.initial + [dict(id=33,learner=False)]),
+            (self.peer, [dict(id=55,learner=True),self.initial[1]]),
+            (self.peer, self.voters),
+        ]:
+            self.node.reset_mock()
+            with self.subTest(bad=bad, members=members), self.assertRaises(SystemExit):
+                self.run_switch([(self.me,bad)], [members])
+            self.node.ctl.assert_not_called()
+            self.node.save.assert_not_called()
+
+    def test_interrupted_transfer_needs_two_concordant_views(self):
+        for bad in [self.peer,dict(self.remote,cluster_id="other"),
+                    dict(self.remote,member_id=77),dict(self.remote,term=4)]:
+            self.node.reset_mock()
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                self.run_switch([(self.me,self.peer),(self.local,bad)],[self.initial,self.voters])
+            self.assertFalse(any("remove" in call[0] for call in self.node.ctl.call_args_list))
+            self.node.save.assert_not_called()
+
+    def test_ambiguous_move_is_reconciled_once_without_repeating_membership_change(self):
+        def interrupted(where,*cmd,**opts):
+            if cmd[0] == "move-leader":
+                raise tool["EtcdError"](where, "context deadline exceeded")
+        self.node.ctl.side_effect = interrupted
+        self.assertEqual(self.run_switch([(self.me,self.peer),(self.local,self.remote)],
+                                         [self.initial,self.voters]), 0)
+        calls = [c[0] for c in self.node.ctl.call_args_list]
+        self.assertEqual(sum(("promote" in x) for x in calls), 1)
+        self.assertEqual(sum(("move-leader" in x) for x in calls), 1)
+        self.assertEqual(sum(("remove" in x) for x in calls), 1)
+        self.node.save.assert_called_once()
+
+    def test_malformed_timeouts_do_not_enter_live_path(self):
+        for value in ("nan", "inf", "-1", "0", "100000"):
+            p = subprocess.run([sys.executable,str(CLI),"switch","--timeout",value],
+                               stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=3)
+            self.assertEqual(p.returncode, 2, value)
+            self.assertIn(b"--timeout",p.stderr)
+
+
 class OperatorLock(unittest.TestCase):
     def test_busy_node_refuses_mutations_but_still_reports_health(self):
         with tempfile.TemporaryDirectory() as home:

@@ -4,6 +4,8 @@
 
 [English](README.md) · [빠른 시작](#빠른-시작) · [모니터링과 복구](docs/operations.ko.md) · [통신 단절 실험](https://github.com/fjvbn2003/duet-lab/blob/main/README.ko.md) · [두 VM 시험 결과](test/results/operations.md)
 
+[데모 열기](https://fjvbn2003.github.io/duet-lab/) · [기여 안내](CONTRIBUTING.ko.md) · [브랜치 전략](BRANCHING.md#한국어)
+
 **두 번째 서버에 복구용 etcd 복제본을 유지합니다.** 투표 멤버 한 대가
 쓰기를 받고, 학습자 한 대는 비동기로 따라가며 이전 값의 조회와 스냅샷 생성을
 지원합니다. 두 사본을 같은 리비전에서 비교하고 백업을 오프라인으로 확인하거나,

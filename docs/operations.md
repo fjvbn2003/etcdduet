@@ -1,5 +1,7 @@
 # Operating etcdduet
 
+[Rolling reboot on two guests](../test/results/operations.md#rolling-reboot) · [Observations](../test/results/rolling-reboot.json)
+
 [한국어](operations.ko.md) · [Quick start](../README.md#quick-start) · [Security](../SECURITY.md)
 
 ## Is replication healthy?
@@ -78,3 +80,12 @@ manager before continuing.
 Use `systemctl --user` for systemd-managed services. Coordinate restarts
 with the service manager so it cannot recreate a container while the CLI is
 working on it. Run `systemctl --user daemon-reload` after replacing a unit.
+
+## An interrupted manual switch
+
+Use `switch` on the intended lead with both nodes available. It verifies the
+two members before writing intent and checks both voters after transferring
+leadership. If confirmation fails, stop changing the pair. Preserve both
+data directories, inspect both endpoints and confirm which node should lead.
+Only an operator should resume a half-finished switch. A lone survivor of
+two voters cannot make quorum. See [the transfer checks](design.md#identity-checks-during-an-operator-switch).

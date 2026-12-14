@@ -4,6 +4,8 @@
 
 [한국어](README.ko.md) · [Quick start](#quick-start) · [Monitoring and recovery](docs/operations.md) · [Network partition lab](https://github.com/fjvbn2003/duet-lab) · [Two-VM trial](test/results/operations.md)
 
+[Replay the outage](https://fjvbn2003.github.io/duet-lab/) · [Contribute](CONTRIBUTING.md) · [Branches](BRANCHING.md)
+
 **Keep a recoverable etcd copy on a second server.** One voter accepts
 writes. A learner follows asynchronously and can serve stale reads and
 snapshots. Compare both copies at one revision, verify a backup offline,

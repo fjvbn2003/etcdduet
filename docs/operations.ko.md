@@ -1,5 +1,7 @@
 # etcdduet 운영 가이드
 
+[두 VM 순차 재부팅 결과](../test/results/operations.md#rolling-reboot) · [관찰 기록](../test/results/rolling-reboot.json)
+
 [English](operations.md) · [빠른 시작](../README.ko.md#빠른-시작) · [보안](../SECURITY.md)
 
 ## 복제가 정상인지 확인하기
@@ -77,3 +79,11 @@ bin/etcdduet verify-backup snapshot.db --restore-test
 systemd로 관리하는 서비스는 `systemctl --user`로 제어합니다.
 직접 실행하는 CLI와 자동 재시작 정책이 동시에 컨테이너를 관리하지 않도록 하십시오.
 유닛 파일을 갱신한 뒤에는 `systemctl --user daemon-reload`를 실행합니다.
+
+## 수동 전환 중 응답이 끊긴 경우
+
+양쪽에 접근할 수 있을 때만 새 lead에서 `switch`를 실행합니다. 전환 전 두 멤버를
+식별하고, 전환 후 둘이 같은 임기의 같은 리더를 보는지 확인합니다. 확인에 실패하면
+양쪽 데이터 디렉터리를 보존하고 두 엔드포인트를 점검하세요. 새 lead를 정하고
+운영자가 직접 중단된 전환을 재개합니다. 투표 노드가 둘인 상태에서는 한 대만으로
+정족수를 채울 수 없습니다. [전환 검사 상세](design.md#identity-checks-during-an-operator-switch).
