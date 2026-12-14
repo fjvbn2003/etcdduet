@@ -125,7 +125,7 @@ kill_run() {
   $P try a login --token-file "$WORK/token" >/dev/null
   $P load --node a --seconds 7 --prefix w: --out "$WORK/kill.ack" --timeout 1 "$@" > "$WORK/kill.json" &
   sleep 3
-  [ "$cut" = 0 ] || { linkcut || { abandon; return 1; }; sleep "$cut"; }
+  [ "$cut" = 0 ] || { linkcut follow || { abandon; return 1; }; sleep "$cut"; }
   $CT kill -s KILL ed-a >/dev/null; wait; sleep 1
   pr=$($P try b get --serializable --token-file "$WORK/token" --key "$K_GEN") || { echo "  cannot read the follow: $pr"; ports_ok; return 1; }
   pr=$(ETCDDUET_TOKEN_FILE=$WORK/token $P present b w: "$WORK/kill.ack"); LOST=$(echo "$pr" | jf missing)
@@ -162,7 +162,7 @@ e05() { echo "== e05 the link between the two servers is cut while a client writ
   local out rc r1 r2 t0 t
   fresh || return
   $P load --node a --seconds 16 --prefix w: --rate 200 --out "$WORK/e05.ack" > "$WORK/e05.json" &
-  sleep 3; linkcut || { abandon; return; }; sleep 3
+  sleep 3; linkcut follow || { abandon; return; }; sleep 3
   out=$(Eb status); rc=$?; echo "$out" | ind
   [ $rc = 1 ] && ok "status on the follow says DEGRADED during the cut" || bad "follow status during the cut (rc=$rc)"
   out=$(Ea status); rc=$?; [ $rc = 1 ] && ok "status on the lead says DEGRADED during the cut" || bad "lead status during the cut (rc=$rc)"

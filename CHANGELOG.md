@@ -78,9 +78,11 @@ these. Docker passed all 143 checks; Podman failed 3; ShellCheck warned.
 - Test rig on Podman: cutting the link took both nodes off it, and the load
   client's connection to the lead's published port was closed at that
   moment (e04: first failed write at the cut instead of the kill; e05: one
-  failed write). On Podman only the follow leaves the link now, and the
-  rig's networks are created with `isolate=true` so that this is a complete
-  cut.
+  failed write). In these two scenarios only the follow leaves the link on
+  Podman now, and the rig's networks are created with `isolate=true` there
+  so that this is a complete cut. The other scenarios still take both nodes
+  off: when the follow alone left and `promote` created its container again
+  during the cut (e08), the new container was back on the link.
 - Test scripts: the `fresh` helper reset `ETCDDUET_UP_EXTRA` to empty, so
   the variable had no effect. ShellCheck warnings (the development host had
   no ShellCheck): `cd` without a check, options split from an unquoted

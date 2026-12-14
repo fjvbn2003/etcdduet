@@ -154,15 +154,19 @@ ports_ok() {
     RIG_FAULT=1; return 1
   done
 }
-# On Podman only the follow leaves the link. With both nodes taken off, the load client's connection to the lead's
-# published port was closed at the moment of the cut (e04 and e05 on the CI runner, Podman 4.9.3), which a cut
-# wire does not do; the lead's container is now left alone. With the networks isolated, taking one node off the
-# link is a complete cut there.
+# linkcut [follow]: the cut takes both nodes off the link. With "follow", on Podman only the follow leaves it:
+# taking the lead off a network closed the open client connections to the lead's published port at that moment
+# (e04 and e05 on the CI runner, Podman 4.9.3), which a cut wire does not do. The scenarios that keep a client
+# writing to the lead through the cut ask for that. With the rig's networks isolated, taking one node off the link
+# is a complete cut on Podman (e05 checks that the follow stands still and both sides see the peer as unreachable).
+# It does not last when the follow's container is created again during the cut, as `promote` does: the new
+# container is on every network of its node. Docker always takes both off.
 linkcut() {
-  [ "$CT" = docker ] && { $CT network disconnect ed-link ed-a 2>/dev/null; }
+  if [ "${1:-}" != follow ] || [ "$CT" = docker ]; then $CT network disconnect ed-link ed-a 2>/dev/null; fi
   $CT network disconnect ed-link ed-b 2>/dev/null; sleep 0.2; ports_ok
 }
-linkheal() { $CT network connect --ip "$IP_B" ed-link ed-b 2>/dev/null; [ "$CT" = docker ] && $CT network connect --ip "$IP_A" ed-link ed-a 2>/dev/null; return 0; }
+# linkheal: both back on the link (connecting a container that is already on it fails, and that is fine)
+linkheal() { $CT network connect --ip "$IP_B" ed-link ed-b 2>/dev/null; $CT network connect --ip "$IP_A" ed-link ed-a 2>/dev/null; return 0; }
 # abandon: what a scenario does when linkcut reports a rig fault: stop its background clients, put the link back
 abandon() { local j; j=$(jobs -p); [ -z "$j" ] || kill $j 2>/dev/null; wait 2>/dev/null; linkheal; return 1; }
 
