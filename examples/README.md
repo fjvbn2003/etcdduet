@@ -71,7 +71,7 @@ Options worth deciding now, because they are fixed at the first start:
   the address of the link between the servers only.
 - `--etcd-option auto-compaction-retention=1h` and other settings of etcd's
   configuration file. etcd does not compact by itself unless told to.
-- `--when-peer-unreachable start`: see step 8.
+- For an isolated restart of an existing lead, see step 8.
 
 ## 3. Server 2: the follow
 
@@ -150,10 +150,9 @@ the lead a small write to commit meanwhile
 ([docs/design.md](../docs/design.md#joining-two-things-etcd-does-to-a-new-learner)).
 The [Quadlet integration test](../test/quadlet.sh) runs a pair through
 a service restart. Preview the unit with `etcdduet quadlet --dry-run`.
-With Docker there is no unit; the containers have no restart policy
-on purpose, so after a reboot run `etcdduet up` from your own boot script.
-If something else starts the container (`docker start`), run `etcdduet
-settle` afterwards.
+Docker containers have no restart policy. After reboot, check both roles
+and use `etcdduet up` in the order in step 8. A bare runtime start bypasses
+the generation check.
 
 ## 7. Planned work on the lead's server: switch
 
@@ -197,25 +196,45 @@ leads:
 So after a power loss: start the follow, then the lead, or start the lead
 with `etcdduet up --wait-peer 300`, which keeps asking for five minutes.
 
-If server 2 is dead and you know it was never promoted, say so:
-
-```sh
-etcdduet up --when-peer-unreachable start
-```
-
-Setting this at the first `up` makes it the node's standing answer. Then a
-lead that returns while the link is cut, after the follow was promoted, comes
-up as a second cluster. The default trades availability for not having to
-untangle that.
+If server 2 is independently fenced and server 1 is the verified,
+authoritative lead, `etcdduet up --when-peer-unreachable start --peer-fenced RECORD`
+permits one isolated start. Supply a real change reference. Never store
+this command in a startup service. Older saved exceptions are ignored.
 
 ## 9. Server 1 is gone: promote
 
-On server 2:
+On server 2, check how the container is managed. Never run a lifecycle
+command while systemd is also managing the container. Back up the whole
+volume before using the stopped database procedure in the guide.
+
+### Operator-confirmed promotion
+
+A disconnected learner stays in that role. Pause application writes. Use
+independent power or management controls to prevent the old writer from
+serving clients or restarting. Record its identity and the evidence. The
+record ID documents your decision. This tool cannot enforce an external fence.
+
+Run the following on the learner. **Stop after the first command.** Review
+the candidate (cluster, member, generation and revision), backups and client acknowledgements.
+If the loss is unacceptable, leave writes paused.
 
 ```sh
-etcdduet promote                       # says what it would do and what it can cost; changes nothing
-etcdduet promote --accept-data-loss
+etcdduet promote --plan
 ```
+
+Confirm once within five minutes on the same host, as the same user and
+with the same options. Enter the displayed code and a non-secret incident
+or change reference on separate lines.
+
+```sh
+read -r CODE
+read -r RECORD
+etcdduet promote --confirm "$CODE" --peer-fenced "$RECORD" --accept-data-loss
+```
+
+Follow the [recovery and upgrade procedure](../docs/recovery.md) to rejoin
+the old node. Compare both copies and reconcile client acknowledgements
+before routing writes.
 
 This builds a new one-member cluster from server 2's copy. What it costs:
 
@@ -234,7 +253,7 @@ This builds a new one-member cluster from server 2's copy. What it costs:
   ([docs/scenarios.md](../docs/scenarios.md#e06)). Restart the applications
   or make them log in again.
 
-Then point the applications at server 2.
+Keep clients paused through the reconciliation in step 10.
 
 ## 10. Server 1 comes back: rejoin, and what only it had
 
@@ -261,8 +280,8 @@ etcdduet salvage --json > only-on-old-lead.jsonl     # keys and values in base64
 `salvage` starts the old directory in a container without a network, lists
 the keys written after the revision the new cluster was built from, and
 stops it. It copies nothing. Whether to write any of those keys into the
-running pair is your decision, key by key: the applications have been
-working against the new cluster in the meantime. Deletions made on the old
+running pair is your decision, key by key. Compare against client records
+before restoring traffic. Deletions made on the old
 lead in its last moments are not listed.
 
 Never start the old lead's container directly with `docker start` or

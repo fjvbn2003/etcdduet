@@ -196,9 +196,10 @@ e04() { echo "== e04 the lead is killed (SIGKILL) while a client writes"
 }
 
 e05() { echo "== e05 the link between the two servers is cut while a client writes to the lead"
-  local out rc r1 r2 t0 t
+  local out rc r1 r2 t0 t target applied progress acked result client_pid
   fresh || return
   $P load --node a --seconds 16 --prefix w: --rate 200 --out "$WORK/e05.ack" > "$WORK/e05.json" &
+  client_pid=$!
   sleep 3; linkcut follow || { abandon; return; }; sleep 3
   out=$(Eb status); rc=$?; echo "$out" | ind
   [ $rc = 1 ] && ok "status on the follow says DEGRADED during the cut" || bad "follow status during the cut (rc=$rc)"
@@ -208,13 +209,40 @@ e05() { echo "== e05 the link between the two servers is cut while a client writ
   [ -n "$r1" ] && [ "$r1" = "$r2" ] && ok "the follow's revision stands still ($r1) while the lead goes on (now $(rev a))" || bad "follow revision during the cut: $r1 then $r2"
   linkheal || { wait; return 1; }
   t0=$(ms)
-  if same_index 30; then
-    t=$(( $(ms) - t0 ))
-    ok "the follow was at the lead's raft index again within $t ms of the link coming back"
-  else
-    bad "the follow did not catch up after the link returned (lead $(sf a raftIndex), follow $(sf b raftIndex))"
+  wait "$client_pid" || { bad "the workload failed before producing its receipt file"; return 1; }
+  # Record a fixed target after the workload ends. An equal historical
+  # prefix of the two databases cannot establish that these writes arrived.
+  target=$(sf a raftIndex)
+  if ! [[ "$target" =~ ^[1-9][0-9]*$ ]]; then
+    bad "cannot establish the lead's final index"
+    return 1
   fi
-  wait
+  progress=10000
+  while :; do
+    applied=$(sf b raftAppliedIndex)
+    t=$(( $(ms) - t0 ))
+    if [ "$t" -gt 90000 ]; then
+      bad "follow failed to apply through index $target within 90 s (last sample: $applied)"
+      break
+    fi
+    if [[ "$applied" =~ ^[1-9][0-9]*$ ]] && [ "$applied" -ge "$target" ]; then
+      ok "the follow applied through the final index $target within $t ms of the link coming back"
+      break
+    fi
+    if [ "$t" -ge "$progress" ]; then
+      echo "  still behind at $t ms: target $target, applied ${applied:-unknown}, revision $(rev b)"
+      progress=$((progress + 10000))
+    fi
+    sleep 0.25
+  done
+  acked=$(J e05 acked)
+  result=$($P present b w: "$WORK/e05.ack")
+  if [ "${acked:-0}" -gt 0 ] && [ "$(echo "$result" | jf acked)" = "$acked" ] &&
+     [ "$(echo "$result" | jf missing)" = 0 ] && [ "$(echo "$result" | jf on_node)" = "$acked" ]; then
+    ok "all $acked client-acknowledged keys are present on the learner"
+  else
+    bad "expected all $acked acknowledged writes in the learner's own copy: $result"
+  fi
   echo "  client: $(J e05 acked) writes acknowledged, errors: $(J e05 errors); longest gap $(J e05 max_gap_ms) ms; last acknowledgement $(J e05 last_ack_at_s) s into the load"
   if [ "$(J e05 errors)" = 0 ]; then ok "the lead refused no write during the cut"; else
     bad "$(J e05 errors) writes failed: $(J e05 first_error) (first $(J e05 first_error_at_s) s into the load)"
@@ -222,6 +250,23 @@ e05() { echo "== e05 the link between the two servers is cut while a client writ
     echo "  slow requests it logged: $($CT logs --since 60s ${RIG}-a 2>&1 | grep 'apply request took too long\|slow fdatasync\|waiting for ReadIndex' | grep -o '"took":"[^"]*"' | tr '\n' ' ' | cut -c1-300)"
   fi
   check "verify says IDENTICAL" Ea verify --wait 20
+}
+
+# For these disposable containers only. Inspect the former lead outside
+# the database network before exercising the two operator commands.
+recover_node() {
+  local candidate=$1 old=$2 plan code rc
+  shift 2
+  case "$(state "$old")" in
+    stopped|exited) ;;
+    *) echo "the old lead is not stopped"; return 1 ;;
+  esac
+  plan=$("$candidate" promote --plan "$@") || return 1
+  code=$(echo "$plan" | sed -n 's/^Confirmation code: //p')
+  [ -n "$code" ] || return 1
+  "$candidate" promote --confirm "$code" --peer-fenced "test-$RIG" --accept-data-loss "$@"
+  rc=$?
+  return "$rc"
 }
 
 e06() { echo "== e06 the lead is gone: promote the follow"
@@ -232,8 +277,8 @@ e06() { echo "== e06 the lead is gone: promote the follow"
   Eb promote > "$WORK/promote.out" 2>&1; rc=$?
   [ $rc = 1 ] && [ "$(role b)" = follow ] && ok "promote without --accept-data-loss explains the loss and changes nothing" || bad "promote without the option (rc=$rc)"
   sed -n '1,8p' "$WORK/promote.out" | ind
-  t0=$(ms); out=$(Eb promote --accept-data-loss 2>&1); rc=$?; t=$(( $(ms) - t0 )); echo "$out" | sed -n '/^PROMOTED/,$p' | ind
-  [ $rc = 0 ] && [ "$(role b)" = lead ] && [ "$(q b put after-promote 1 | line)" = OK ] && ok "promote --accept-data-loss: the follow is a lead and accepts writes, $t ms after the command was started" || bad "promote (rc=$rc)"
+  t0=$(ms); out=$(recover_node Eb a 2>&1); rc=$?; t=$(( $(ms) - t0 )); echo "$out" | sed -n '/^PROMOTED/,$p' | ind
+  [ $rc = 0 ] && [ "$(role b)" = lead ] && [ "$(q b put after-promote 1 | line)" = OK ] && ok "confirmed recovery: the follow is a lead and accepts writes, $t ms after the command was started" || bad "promote (rc=$rc)"
   r1=$(rev b)
   echo "  revision before $r0, after $r1; cluster ID before $cid0, after $(sf b header.cluster_id)"
   pr=$($P present b w: "$WORK/kill.ack")
@@ -252,7 +297,7 @@ e06() { echo "== e06 the lead is gone: promote the follow"
   $P fill a 1000 base: >/dev/null; same_index 10; sleep 20
   echo "  a lease of 120 s with one key, 20 s old on the lead: $(q a lease timetolive "$lease" --keys | line)"
   r0=$(rev b); $CT kill -s KILL ${RIG}-a >/dev/null; sleep 1
-  out=$(Eb promote --accept-data-loss --bump-revision 0 2>&1); rc=$?
+  out=$(recover_node Eb a --bump-revision 0 2>&1); rc=$?
   [ $rc = 0 ] && ok "promote --bump-revision 0: $(echo "$out" | sed -n 's/^\(PROMOTED in [0-9]* ms\).*/\1/p'); revision $r0 before, $(rev b) after (it goes on where the follow was)" || bad "promote --bump-revision 0 (rc=$rc): $out"
   out=$(q b lease timetolive "$lease" --keys | line); echo "  the lease on the promoted node: $out"
   case "$out" in *"remaining(1"[0-2][0-9]s*) ok "the lease and its key came along; its time to live started again at the full 120 s";; *) echo "  note  lease after promote: $out";; esac
@@ -266,7 +311,12 @@ e06() { echo "== e06 the lead is gone: promote the follow"
   fresh || return
   $P fill a 5000 base: >/dev/null; same_index 10; r0=$(rev b)
   $CT kill -s KILL ${RIG}-a >/dev/null; $CT restart -t 10 ${RIG}-b >/dev/null; sleep 3
-  t0=$(ms); out=$(Eb promote --accept-data-loss 2>&1); rc=$?; t=$(( $(ms) - t0 ))
+  if Eb promote --plan >"$WORK/restart.log" 2>&1; then
+    bad "restarted learner accepted a live recovery plan"
+    return 1
+  fi
+  Eb down >/dev/null || { bad "stop learner before file recovery"; return 1; }
+  t0=$(ms); out=$(recover_node Eb a --from-db 2>&1); rc=$?; t=$(( $(ms) - t0 ))
   echo "$out" | grep -E 'does not answer|database file|^PROMOTED|keys as of' | ind
   [ $rc = 0 ] && [ "$(role b)" = lead ] && ok "promote worked from the stopped learner's database file in $t ms" || bad "promote from the database file (rc=$rc): $out"
   out=$($P until b 5 5000 base:) && ok "all 5000 keys are there (revision $r0 before, $(rev b) after)" || bad "keys after promote from the database file"
@@ -275,7 +325,7 @@ e06() { echo "== e06 the lead is gone: promote the follow"
 e07() { echo "== e07 the old lead comes back after a promote: guard, rejoin, and what it alone held"
   local out rc t0 t n
   kill_run "lead killed under load" 0 || return
-  Eb promote --accept-data-loss >/dev/null 2>&1 || { bad "promote"; return; }
+  recover_node Eb a >/dev/null || { bad "promote"; return; }
   q b put after-promote 1 >/dev/null
   out=$(Ea up 2>&1); rc=$?; echo "$out" | ind
   [ $rc = 1 ] && [ "$(state a)" != running ] && ok "\`up\` on the old lead is refused by the guard: the peer leads a newer generation" || bad "up on the old lead (rc=$rc, container $(state a))"
@@ -305,13 +355,27 @@ for line in sys.stdin:
   check "the pair is still HEALTHY after salvage" Ea status
 }
 
-e08() { echo "== e08 split brain: the link is cut, the follow is promoted, both sides take writes"
+e08() { echo "== e08 split brain: block a blind promotion, then simulate a manual restart of the old lead"
   local out rc t0
   fresh || return
   $P fill a 1000 base: >/dev/null; same_index 10
   linkcut || { abandon; return; }; sleep 1
   out=$(Eb promote --accept-data-loss 2>&1); rc=$?
-  [ $rc = 0 ] && ok "with the link cut the follow cannot tell a dead lead from an unreachable one: promote goes through" || bad "promote during the cut (rc=$rc): $out"
+  if [ "$rc" = 1 ] && [ "$(role b)" = follow ]; then
+    ok "a cut and loss acceptance alone cannot promote"
+  else
+    bad "unsafe promotion during the cut: $out"
+    return 1
+  fi
+  if Eb promote --force --accept-data-loss >"$WORK/force.log" 2>&1; then
+    bad "legacy --force bypassed the operator decision"
+    return 1
+  fi
+  $CT kill -s KILL "$RIG-a" >/dev/null || { bad "fence A"; return 1; }
+  out=$(recover_node Eb a 2>&1) || { bad "confirmed recovery: $out"; return 1; }
+  # Deliberately bypass the boot guard to check diagnosis and salvage.
+  $CT start "$RIG-a" >/dev/null || { bad "restart old A"; return 1; }
+  sleep 3
   q a put only-a 1 >/dev/null; q a put both from-a >/dev/null; q a del base:0000007 >/dev/null
   q b put only-b 1 >/dev/null; q b put both from-b >/dev/null
   [ "$(role a)" = lead ] && [ "$(role b)" = lead ] && ok "both nodes are leads and both accepted writes" || bad "roles: A=$(role a), B=$(role b)"
@@ -347,7 +411,11 @@ e09() { echo "== e09 guard: a node restarts without anybody looking"
   [ -s "$WORK/secret" ] || $E secret --host "$IP_A" --host "$IP_B" --out "$WORK/secret" >/dev/null
   node_up a lead >/dev/null 2>&1 || { bad "lead up"; return; }
   $CT stop -t 10 ${RIG}-a >/dev/null
-  out=$(Ea up 2>&1); rc=$?; [ $rc = 0 ] && ok "it may start alone: $(echo "$out" | head -1 | cut -c1-160)" || bad "lone lead restart (rc=$rc): $out"
+  out=$(Ea up 2>&1); rc=$?
+  [ "$rc" = 1 ] && ok "even the first restart of an isolated lead is blocked" || bad "unconfirmed restart"
+  Ea up --when-peer-unreachable start --peer-fenced "test-$RIG" >/dev/null && ok "explicit isolated start" || bad "isolated start"
+  $CT stop -t 10 "$RIG-a" >/dev/null
+  Ea guard >/dev/null 2>&1; [ $? = 1 ] && ok "the exception does not survive an isolated start" || bad "persistent override"
   echo "  -- the lead restarts, the follow is running"
   fresh || return
   $CT stop -t 10 ${RIG}-a >/dev/null
@@ -369,14 +437,14 @@ e09() { echo "== e09 guard: a node restarts without anybody looking"
   [ $rc = 0 ] && ok "\`up --wait-peer 60\` on the lead, the follow's container started 6 s later: the lead was up after $t ms" || bad "up --wait-peer (rc=$rc): $out"
   echo "  -- the old lead comes back after the follow was promoted"
   wait_healthy; $CT kill -s KILL ${RIG}-a >/dev/null; sleep 1
-  Eb promote --accept-data-loss >/dev/null 2>&1 || { bad "promote"; return; }
+  recover_node Eb a >/dev/null || { bad "promote"; return; }
   out=$(Ea guard 2>&1); rc=$?
   [ $rc = 1 ] && ok "guard, the new lead reachable: $(echo "$out" | cut -c1-200)" || bad "guard with a promoted peer (rc=$rc): $out"
   $CT pause ${RIG}-b >/dev/null
   out=$(Ea guard 2>&1); rc=$?
   [ $rc = 1 ] && ok "guard, the new lead unreachable (its container is paused): $(echo "$out" | cut -c1-200)" || bad "guard with an unreachable peer (rc=$rc): $out"
   out=$(Ea guard --when-peer-unreachable start 2>&1); rc=$?
-  [ $rc = 0 ] && ok "guard --when-peer-unreachable start lets it through and says what that risks: $(echo "$out" | cut -c1-260)" || bad "guard --when-peer-unreachable start (rc=$rc): $out"
+  [ "$rc" != 0 ] && ok "guard never authorizes a persistent exception" || bad "guard bypass"
   $CT unpause ${RIG}-b >/dev/null
   $CT start ${RIG}-a >/dev/null; sleep 2
   [ "$(role a)" = lead ] && [ "$(q a put x 1 | line)" = OK ] && ok "a bare \`$CT start\` asks nobody: the old lead is up and accepts writes next to the new one (two clusters)" || bad "bare start of the old lead: role $(role a)"
@@ -633,7 +701,7 @@ e20() { echo "== e20 the data in a directory of the host instead of a named volu
   out=$(Eb switch 2>&1); rc=$?; [ $rc = 0 ] && ok "switch: $(echo "$out" | grep '^switched' | cut -c1-120)" || bad "switch on host directories (rc=$rc): $out"
   out=$(Ea rejoin --yes 2>&1); rc=$?; [ $rc = 0 ] && ok "rejoin: $(echo "$out" | grep '^REJOINED' | cut -c1-120)" || bad "rejoin on host directories (rc=$rc): $out"
   $CT kill -s KILL ${RIG}-b >/dev/null; sleep 1
-  out=$(Ea promote --accept-data-loss 2>&1); rc=$?; [ $rc = 0 ] && ok "promote: $(echo "$out" | grep '^PROMOTED' | cut -c1-120)" || bad "promote on host directories (rc=$rc): $out"
+  out=$(recover_node Ea b 2>&1); rc=$?; [ $rc = 0 ] && ok "promote: $(echo "$out" | grep '^PROMOTED' | cut -c1-120)" || bad "promote on host directories (rc=$rc): $out"
   out=$(Eb rejoin --yes 2>&1); rc=$?; [ $rc = 0 ] && ok "rejoin: $(echo "$out" | grep '^REJOINED' | cut -c1-120)" || bad "rejoin on host directories (rc=$rc): $out"
   echo "  directories on the host afterwards: A: $(ls "$WORK/data-a" | tr '\n' ' ') B: $(ls "$WORK/data-b" | tr '\n' ' ')"
   out=$(Eb backup 2>&1); rc=$?; [ $rc = 0 ] && ok "$(echo "$out" | head -1 | sed "s|$WORK|.work|g")" || bad "backup (rc=$rc): $out"

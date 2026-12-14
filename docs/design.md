@@ -29,7 +29,7 @@ two cases. So a person decides, with one of three commands:
 | Command | When | Loses writes? |
 |---|---|---|
 | `switch` | both nodes are up; planned work on the lead's server | no |
-| `promote --accept-data-loss` | the lead is gone; run on the follow | whatever the lead acknowledged and the follow had not received yet |
+| [Operator-confirmed promotion](recovery.md) | the lead is gone; run on the follow | whatever the lead acknowledged and the follow had not received yet |
 | `rejoin --yes` | a node comes back after the other was promoted | that node's own copy is set aside, not deleted |
 
 ## What was explored first (e00)
@@ -56,13 +56,17 @@ log restores it afterwards.
 What does work is building a **new** one-member cluster from the learner's
 copy of the data, and that is what `promote` does:
 
-1. If the learner still answers, `etcdctl snapshot save` against it. A
-   learner whose lead is dead keeps answering this (and serializable reads).
-2. If it does not answer, its database file `member/snap/db` is used as it is
-   on disk, with `--skip-hash-check` (the file has no integrity hash, which
-   only a snapshot taken through the API has). A learner that was restarted
-   after the lead died is in this state: it never opens its client port
-   (scenario e04).
+1. Follow [the manual recovery procedure](recovery.md). Fence the voter,
+   check the client and peer ports, then review the live learner's role,
+   membership, generation, revision and process identity. Confirmation uses
+   the same inputs. A changed snapshot revision aborts recovery.
+2. Use `etcdctl snapshot save` against the live learner. If the learner no
+   longer serves reads after a restart, preserve the whole volume including
+   the WAL. Only the separate `--from-db` path on a stopped learner reads
+   `member/snap/db` with `--skip-hash-check`. It has no snapshot integrity
+   trailer and can omit entries still in the WAL. Failed live snapshots
+   never select this path automatically.
+
 3. `etcdutl snapshot restore` into a new directory, as a one-member cluster
    with a new cluster token.
 4. Start etcd on the new directory, write the generation record.
@@ -182,13 +186,12 @@ never restarts etcd behind the guard's back. The decision:
 | This node was | The peer answers | Decision |
 |---|---|---|
 | follow | anything, or nothing | start. A learner alone accepts no write. |
-| lead, no follow ever joined | nothing | start. Nobody could have been promoted. |
 | lead | as a follow of the same cluster | start |
 | lead | as the lead of a newer generation or of another cluster | **refuse**: "Run `etcdduet rejoin` here" |
 | lead | no client answer, but its peer port answers with this cluster's ID | start. The peer is a learner waiting for its lead: it was not promoted. |
-| lead | nothing at all | **refuse** by default; `--when-peer-unreachable start` starts and says what that risks |
+| lead | nothing at all | **refuse** even if no learner had been recorded |
 
-The fifth row exists because of a deadlock that was measured, not foreseen:
+The peer-port check exists because of a deadlock that was measured, not foreseen:
 after both servers lose power, the follow's etcd serves no client until its
 lead is back (it cannot even answer "which generation?"), and the lead would
 wait for an answer forever. etcd's peer port answers from the first moment
@@ -205,16 +208,15 @@ What guard does **not** cover:
   next to the new one. `status` then says TWO CLUSTERS, and `rejoin` on the
   node whose side you give up repairs it; what that side alone held is still
   in its old directory.
-- **Unreachable is not dead.** With the default (`refuse`), a lead that
-  returns while the other server is down stays down until a person looks.
-  That is the safe side and it costs availability. With `start`, a lead that
-  returns while the link is cut and the follow has been promoted becomes a
-  second cluster. Choose per site; there is no setting that is right in both
-  cases.
-- **A promote while the lead is alive.** If the link is cut and someone
-  promotes the follow, both sides take writes (scenario e08). guard only
-  speaks when a node starts; the running old lead is not stopped by anything.
-  Stop the old lead first if you can reach it.
+- **Unreachable is not dead.** Older persistent startup exceptions are
+  ignored. Only an explicit `up --when-peer-unreachable start --peer-fenced RECORD`
+  can allow a single isolated start of a verified existing lead. The record
+  does not implement fencing. Never include this exception in a service.
+- **Loss of fencing.** If a running former voter continues serving clients,
+  both copies can diverge. Scenario e08 tests refusal of blind promotion
+  before deliberately starting the old voter outside the CLI to exercise
+  split-brain diagnostics. Stop and independently isolate the old writer
+  before confirming recovery.
 
 ## Why the lead is started twice the first time
 
@@ -284,10 +286,17 @@ etcd's own consistency check, `etcdctl endpoint hashkv`, is refused by a
 learner. `verify` therefore reads both nodes with **serializable** range
 requests at one fixed revision:
 
-1. take the lower of the two nodes' current revisions, R;
-2. page through the keyspace on both nodes at revision R (`--rev R`), 2000
-   keys per request by default;
-3. compare key, value, create revision, mod revision, version and lease ID.
+1. Validate both member identities and record the **higher** revision
+   at the first observation as the minimum target.
+2. Wait for both members to reach that target. If one stays behind, exit
+   1 without comparing stale data. Once both have reached it, the smaller
+   of the two current revisions gives a fixed R at or beyond the target.
+3. Read the keyspace at R (`--rev R`), 2,000 keys per request by default.
+   Check the responding cluster and member, row counts, key order and
+   revision bounds. Overlap each page with its predecessor.
+4. Compare key, value, create revision, modification revision, version
+   and lease ID. Inspect [lag and errors](operations.md#verification-during-replication-lag)
+   separately from differences.
 
 Because both sides are read at the same revision, a client may keep writing
 while it runs (scenario e15). Keys are passed to `etcdctl` as arguments, and
@@ -295,21 +304,26 @@ an argument cannot carry a NUL byte or be valid if it is not UTF-8, so the
 page boundaries are moved to a key that can be passed; scenario e01 runs it
 over such keys with three keys per page.
 
-`verify --hash` is the stronger and cheaper check when both nodes are the
-same cluster: it takes a snapshot of the follow into its own data volume and
-lets `etcdutl hashkv --rev R` compute, offline, the hash that the learner
-refuses to compute online; the lead answers `endpoint hashkv --rev R`
-directly. The two numbers cover the whole history from the last compaction
-to R, not only the current values.
+For two members of the same cluster, `verify --hash` compares their
+history from the last compaction through R. The lead answers `endpoint
+hashkv --rev R`. The learner cannot serve that request, so a temporary
+client takes a snapshot over the local service container's network with
+read-only credentials. It saves the snapshot under a private directory
+in the invoking node's configuration directory. An offline `etcdutl
+hashkv --rev R` container can write to that temporary directory and has
+no network, service data volume or credentials. The verifier checks the
+learner identity after the snapshot and the lead identity in the hash
+response. The result has `file: null`. See [storage requirements](operations.md#snapshot-storage-for-hash-comparisons).
 
 Limits:
 
 - After a split, the two nodes are different clusters and revisions mean
   different things. `verify` then compares keys and values only and says so.
-- `verify` holds one page per node in memory and keeps one `etcdctl` process
-  per page; its time grows linearly with the number of keys
+- `verify` prefetches a page per endpoint. Runs of binary keys that cannot
+  travel as process arguments may require larger pages to find a usable
+  cursor. Memory also depends on value sizes. Time grows with key count
   ([scenarios.md](scenarios.md#e15) has the numbers up to 1,000,000 keys).
-- `--hash` needs free space for one snapshot in the follow's volume.
+- `--hash` needs space for a complete snapshot on the invoking host.
 - `--hash` cannot compare at exactly the revision the lead was compacted at.
   For that one revision the lead answers with the hash it stored while
   compacting, which covers another range than a hash computed from a
@@ -387,7 +401,7 @@ and a cron job that copies a snapshot to the other server.
 |---|---|---|
 | Lost when server 1 dies | up to N minutes of writes | what the lead acknowledged in the last moments before it died and had not sent yet (scenarios e04, e06) |
 | Lost when the link was already down | up to N minutes | everything since the link went down (scenario e04) |
-| Work to bring it back on server 2 | copy, `etcdutl snapshot restore`, write a configuration, start | `etcdduet promote --accept-data-loss` |
+| Work to bring it back on server 2 | copy, `etcdutl snapshot restore`, write a configuration, start | [Review and confirm recovery](recovery.md) |
 | Server 2 is of use meanwhile | no | serializable reads, snapshots, `verify` |
 
 The periodic-snapshot side of this table was not run as a scenario (planned

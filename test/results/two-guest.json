@@ -1,15 +1,15 @@
 {
-  "observed_at": "2026-12-14T17:20:27+00:00",
+  "observed_at": "2026-12-14T22:41:01+00:00",
   "steps": [
     {
       "phase": "connected",
-      "elapsed_ms": 1053,
+      "elapsed_ms": 1042,
       "a": "v1",
       "b": "v1",
       "check": {
         "healthy": true,
         "metrics": {
-          "certificate_expiration_timestamp_seconds": 2112628822,
+          "certificate_expiration_timestamp_seconds": 2112648056,
           "lag_entries": 0,
           "local_lead": 1
         },
@@ -24,13 +24,13 @@
     },
     {
       "phase": "partitioned",
-      "elapsed_ms": 5020,
+      "elapsed_ms": 4911,
       "a": "v2",
       "b": "v1",
       "check": {
         "healthy": false,
         "metrics": {
-          "certificate_expiration_timestamp_seconds": 2112628822
+          "certificate_expiration_timestamp_seconds": 2112648056
         },
         "nodes": {
           "local": true,
@@ -45,13 +45,13 @@
     },
     {
       "phase": "reconnected",
-      "elapsed_ms": 8593,
+      "elapsed_ms": 8717,
       "a": "v2",
       "b": "v2",
       "check": {
         "healthy": true,
         "metrics": {
-          "certificate_expiration_timestamp_seconds": 2112628822,
+          "certificate_expiration_timestamp_seconds": 2112648056,
           "lag_entries": 0,
           "local_lead": 1
         },
@@ -66,11 +66,11 @@
     }
   ],
   "verified": true,
-  "duration_ms": 10842,
+  "duration_ms": 10924,
   "engine": "etcd",
   "tool": "etcdduet",
   "source_sha256": {
-    "bin/etcdduet": "31fe0e1b1cabd9a3f6daf1b93a92e4e77643d9f27b8949a99a7eb9900db57199"
+    "bin/etcdduet": "aa6cd9aeb11a0aa275ea403407642a8d4e69882a23786431b9a6e2f840230c8c"
   },
   "image_tag": "gcr.io/etcd-development/etcd:v3.7.4",
   "image_id": "sha256:f4ffa6a96403c4245617d1ce46b6530a2359e79fbbff85face0ae305f9a811dd",

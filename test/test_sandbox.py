@@ -113,20 +113,27 @@ class SandboxTest(unittest.TestCase):
             "-uc",
             """
 . test/lib.sh
-P=true
+P=fake_probe
+fake_probe() {
+    if [ "$1" = present ]; then echo '{"acked":1,"missing":0,"on_node":1}'; fi
+}
 fresh() { :; }
 sleep() { :; }
 linkcut() { :; }
-linkheal() { :; }
-J() { echo 0; }
+linkheal() { touch "$WORK/healed"; }
+ms() {
+    if [ -e "$WORK/measured" ]; then echo 90100; return; fi
+    if [ -e "$WORK/healed" ]; then touch "$WORK/measured"; fi
+    echo 0
+}
+J() { if [ "$2" = acked ]; then echo 1; else echo 0; fi; }
 ind() { cat; }
 line() { cat; }
 Ea() { return 1; }
 Eb() { return 1; }
 q() { echo OK; }
 rev() { echo 12; }
-sf() { echo 12; }
-same_index() { return 1; }
+sf() { if [ "$1" = a ]; then echo 12; else echo 8; fi; }
 check() { :; }
 """
             + scenario
@@ -136,8 +143,9 @@ test "$FAIL" = 1
 """,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("catch up", result.stdout)
-        self.assertNotIn("at the lead's raft index again", result.stdout)
+        self.assertIn("failed to apply through index 12 within 90 s (last sample: 8)", result.stdout)
+        self.assertNotIn("applied through the final index", result.stdout)
+        self.assertIn("all 1 client-acknowledged keys", result.stdout)
 
     def test_swapping_directories_invalidates_the_record(self):
         first, second = self.new(), self.new()

@@ -7,6 +7,35 @@ While the version is 0.x, any release may change commands, options or output.
 
 ## [Unreleased]
 
+### Breaking changes
+
+- Require a five-minute, single-use `promote --plan` confirmation, a
+  separate `--peer-fenced` record and explicit acceptance of possible
+  write loss. Remove the promotion override `--force`. See the
+  [recovery guide](docs/recovery.md) before upgrading.
+- Use a live, revision-checked snapshot. Read a stopped learner's database
+  file only when the operator selects `--from-db` in both steps.
+- Check both peer ports. Ignore saved startup exceptions. A single isolated
+  start of an existing lead requires a separate, explicit fence record.
+- Check the identity and peer URLs of an existing member before a join.
+- Require `verify` to reach the higher initial revision on both nodes. This
+  can change earlier successful checks to a lag report. Reject malformed
+  range replies, inconsistent hashes and duplicate endpoint identities.
+
+### Operations
+
+- Record [two manual recovery drills](test/results/manual-recovery.md)
+  on separate hosts, with a process kill, VM halt and rejoin on the original disk.
+
+- Recover a live Quadlet learner with `promote --plan --quadlet` and
+  a separate confirmation. Verify the Podman monitor, user service
+  invocation, snapshot and shutdown before starting a standalone lead.
+  Generated services now wait for explicit intervention after failure.
+
+- Isolate `verify --hash` snapshots from service data and remove them after
+  comparison. Reserve space in the local configuration directory. The JSON
+  `file` field is now null. Reject identity changes during the check.
+
 - Add `up --host-user` for local Docker data directories. Run both etcd and
   its recovery helpers as the same non-root UID and GID.
 - Check that the host-directory scenario removes its own files. Track generated

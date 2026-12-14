@@ -1,7 +1,7 @@
 {
   "engine": "etcd",
   "tool": "etcdduet",
-  "started": "2026-12-14T17:20:41+00:00",
+  "started": "2026-12-14T22:37:07+00:00",
   "guests": 2,
   "os": "Rocky Linux 9.8",
   "runtime": "rootless Podman 5.8.2",
@@ -21,7 +21,7 @@
       "check": {
         "healthy": true,
         "metrics": {
-          "certificate_expiration_timestamp_seconds": 2112628842,
+          "certificate_expiration_timestamp_seconds": 2112647839,
           "lag_entries": 0,
           "local_lead": 1
         },
@@ -48,7 +48,7 @@
       "check": {
         "healthy": true,
         "metrics": {
-          "certificate_expiration_timestamp_seconds": 2112628842,
+          "certificate_expiration_timestamp_seconds": 2112647839,
           "lag_entries": 0,
           "local_lead": 1
         },
@@ -76,7 +76,7 @@
       "check": {
         "healthy": true,
         "metrics": {
-          "certificate_expiration_timestamp_seconds": 2112628842,
+          "certificate_expiration_timestamp_seconds": 2112647839,
           "lag_entries": 0,
           "local_lead": 1
         },
@@ -92,6 +92,6 @@
       "boot_id_changed": true
     }
   ],
-  "source_sha256": "31fe0e1b1cabd9a3f6daf1b93a92e4e77643d9f27b8949a99a7eb9900db57199",
-  "finished": "2026-12-14T17:22:54+00:00"
+  "source_sha256": "aa6cd9aeb11a0aa275ea403407642a8d4e69882a23786431b9a6e2f840230c8c",
+  "finished": "2026-12-14T22:40:19+00:00"
 }

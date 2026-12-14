@@ -22,6 +22,7 @@ Python 3.6+ standard library only.
 import argparse
 import contextlib
 import fcntl
+import errno
 import base64
 import concurrent.futures
 import hashlib
@@ -30,17 +31,17 @@ import io
 import json
 import os
 import platform
-import queue
 import re
 import secrets
 import shlex
 import shutil
+import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
-import threading
 import time
 import uuid
 
@@ -77,6 +78,23 @@ class EtcdError(Exception):
     def __init__(self, where, msg):
         Exception.__init__(self, "%s: %s" % (where, msg))
         self.where, self.msg = where, msg
+
+
+class InvalidReply(EtcdError):
+    """A reply arrived but could not establish identity or state."""
+
+
+def endpoint_reply(records, key, where):
+    if (not isinstance(records, list) or len(records) != 1 or not isinstance(records[0], dict)
+            or not isinstance(records[0].get(key), dict)):
+        raise InvalidReply(where, "expected one etcd %s response" % key)
+    body = records[0][key]
+    header = body.get("header")
+    if (not isinstance(header, dict)
+            or any(type(header.get(k)) is not int or not 0 < header[k] < 2 ** 64 for k in ("cluster_id", "member_id"))
+            or type(header.get("revision")) is not int or not 0 < header["revision"] < 2 ** 63):
+        raise InvalidReply(where, "missing or invalid etcd identity or revision")
+    return body, header
 
 
 def write_private(path, text, exclusive=False):
@@ -145,7 +163,7 @@ def why(p):
 
 # ---------------------------------------------------------------- the node: its config directory and its container
 
-def stop_container(runtime, name, grace, remove=True):
+def stop_container(runtime, name, grace, remove=True, expected_id=None):
     """Confirm identity and shutdown. An unavailable runtime is not evidence of a stopped node."""
     def call(*cmd):
         try:
@@ -175,6 +193,8 @@ def stop_container(runtime, name, grace, remove=True):
         die("cannot confirm %s is a etcdduet container. Check its name and mounts" % name, 1)
 
     current = inspect(name)
+    if expected_id is not None and (not current or current[0] != expected_id):
+        die("the candidate changed before shutdown. Inspect both nodes and re-plan.", 1)
     if not current:
         return False
     cid, status = current
@@ -336,8 +356,8 @@ class Node:
             return out
         try:
             return json.loads(out) if out.strip() else {}
-        except ValueError:
-            raise EtcdError(label, "unexpected output: %s" % out.strip()[:200])
+        except (ValueError, RecursionError):
+            raise InvalidReply(label, "could not decode the etcd response")
 
     def util(self, *argv, **kw):
         """Run etcdutl on the data volume in a throwaway container. Returns the CompletedProcess."""
@@ -388,8 +408,8 @@ class Node:
         c.update(st.get("etcd_options") or {})
         write_private(os.path.join(self.mnt, name), json.dumps(c, indent=1, sort_keys=True) + "\n")
 
-    def stop(self, name=None, remove=False):
-        stop_container(self.rt, name or self.name, 30, remove=remove)
+    def stop(self, name=None, remove=False, expected_id=None):
+        stop_container(self.rt, name or self.name, 30, remove=remove, expected_id=expected_id)
         self.forget()
 
     def start(self):
@@ -413,9 +433,15 @@ class Node:
 def facts(node, where, timeout=5, via=None, grace=20):
     """What `endpoint status` says about a member, reduced to what this tool decides on."""
     j = node.ctl(where, "endpoint", "status", timeout=timeout, via=via, grace=grace)
-    s = (j[0] if isinstance(j, list) and j else {}).get("Status") or {}
-    h = s.get("header") or {}
-    errors = [str(e) for e in s.get("errors") or []]
+    s, h = endpoint_reply(j, "Status", where)
+    # etcd omits the zero leader during elections, and isLearner on voters.
+    errors = s.get("errors", [])
+    if (type(s.get("isLearner", False)) is not bool
+            or not isinstance(errors, list) or not all(isinstance(e, str) for e in errors)
+            or any(type(s.get(k, 0)) is not int or not 0 <= s.get(k, 0) < 2 ** 64
+                   for k in ("leader", "raftIndex", "raftAppliedIndex", "raftTerm", "dbSize", "dbSizeInUse"))
+            or s.get("isLearner") and s.get("leader") == h["member_id"]):
+        raise InvalidReply(where, "invalid endpoint status or conflicting role")
     f = {"cluster_id": "%x" % int(h.get("cluster_id", 0)), "member_id": int(h.get("member_id", 0)),
          "leader": int(s.get("leader", 0)), "learner": bool(s.get("isLearner")), "revision": int(h.get("revision", 0)),
          "raft_index": int(s.get("raftIndex", 0)), "applied": int(s.get("raftAppliedIndex", 0)),
@@ -449,17 +475,32 @@ def both(fn, node, *rest, **kw):
 def get_key(node, where, key, timeout=5, via=None):
     """One key, read from this member's own copy (serializable: a learner answers it too). None if absent."""
     j = node.ctl(where, "get", "--consistency=s", "--", key, timeout=timeout, via=via)
-    kvs = j.get("kvs") or []
-    return base64.b64decode(kvs[0].get("value", "")).decode("utf-8", "replace") if kvs else None
+    try:
+        if not isinstance(j, dict) or not isinstance(j.get("header"), dict):
+            raise ValueError
+        kvs = j.get("kvs", [])
+        if kvs == [] and not j.get("count"):
+            return None
+        if (not isinstance(kvs, list) or len(kvs) != 1 or not isinstance(kvs[0], dict)
+                or j.get("count") != 1 or base64.b64decode(kvs[0]["key"], validate=True) != key.encode()):
+            raise ValueError
+        return base64.b64decode(kvs[0].get("value", ""), validate=True).decode("utf-8")
+    except (ValueError, KeyError, TypeError):
+        raise InvalidReply(where, "malformed response for a control key")
 
 
 def gen_record(node, where, timeout=5, via=None):
     v = get_key(node, where, KEY_GEN, timeout, via)
+    if v is None:
+        return {}
     try:
-        r = json.loads(v) if v else {}
-    except ValueError:
-        r = {}
-    return r if isinstance(r, dict) else {}
+        r = json.loads(v)
+        if (not isinstance(r, dict) or type(r.get("gen")) is not int or r["gen"] < 1
+                or not isinstance(r.get("lead"), str) or not r["lead"]):
+            raise ValueError
+        return r
+    except (ValueError, TypeError, RecursionError):
+        raise InvalidReply(where, "invalid generation record. Inspect membership before continuing.")
 
 
 def put_gen(node, where, gen, lead, how, extra=None, via=None):
@@ -775,13 +816,18 @@ def join_as_learner(node, wait, how):
     if not gen:
         die("the peer's cluster was not created by etcdduet (key %s is missing)" % KEY_GEN, 1)
     my_url = url(st["advertise"], st["peer_port"])
-    for m in members(node, "peer"):
+    roster = members(node, "peer")
+    if len(roster) not in (1, 2) or sum(m["id"] == peer["member_id"] for m in roster) != 1:
+        die("unexpected cluster membership. Inspect both nodes before joining.", 1)
+    for m in roster:
         if m["id"] == peer["member_id"]:
             continue
         if not m["learner"]:
             die("the peer's cluster has a second voting member (%s). Finish or undo that first; see `etcdduet status`."
                 % (m["name"] or m["peer_urls"]), 1)
-        # a learner left over from before: this node under its old identity, or a join that never finished
+        if m["name"] not in ("", node.member()) or m["peer_urls"] != [my_url]:
+            die("a different learner occupies the second slot. Inspect its identity before joining.", 1)
+        # A previous join by this exact member may have been interrupted.
         node.ctl("peer", "member", "remove", "%x" % m["id"])
     node.ctl("peer", "member", "add", node.member(), "--learner", "--peer-urls=" + my_url)
     target = facts(node, "peer")["raft_index"]
@@ -815,6 +861,12 @@ def join_as_learner(node, wait, how):
 def cmd_up(args):
     probe = Node(args, need_state=False)
     first = not probe.st.get("initialised")
+    isolated = args.when_peer_unreachable == "start"
+    if isolated:
+        if first or probe.st.get("role") != "lead" or not valid_fence(args.peer_fenced):
+            die("isolated startup requires an existing lead and --peer-fenced RECORD after independent isolation", 1)
+    elif args.peer_fenced is not None:
+        die("only use --peer-fenced with --when-peer-unreachable start", 1)
     if first and not args.dry_run and probe.container():
         die("a container named %s already exists. Inspect it before initializing this node" % probe.name, 1)
     node = setup(args) if first else probe
@@ -822,9 +874,6 @@ def cmd_up(args):
     if not first:
         if args.host_user and st.get("host_user") != "%d:%d" % (os.geteuid(), os.getegid()):
             die("--host-user may only be chosen on first setup. Inspect data ownership before migration.", 1)
-        if args.when_peer_unreachable and not args.dry_run:
-            st["when_peer_unreachable"] = args.when_peer_unreachable
-            node.save()
         given = [o for o in ("role", "peer", "advertise", "secret_file", "data", "network", "publish", "etcd_option", "peer_probe") if getattr(args, o)]
         if given and not args.dry_run:
             say("NOTE: this node is already set up; --%s %s ignored. Roles change with switch, promote and rejoin;"
@@ -863,8 +912,8 @@ def cmd_up(args):
         say("node up as follow (learner) of %s in %.0f ms; caught up to raft index %d, revision %d, %.0f ms after its container started"
             % (st["peer"], (time.monotonic() - t0) * 1000, f["raft_index"], f["revision"], el * 1000))
         return 0
-    # a node that was set up before: `guard` decides whether it may start
-    ok, reason = guard(node, args.wait_peer)
+    # A one-time exception must never be written to disk or picked up by systemd.
+    ok, reason = guard(node, args.wait_peer, args.peer_fenced if isolated else None)
     say("guard: " + reason)
     if not ok:
         return 1
@@ -918,7 +967,7 @@ def cmd_down(args):
 
 # ---------------------------------------------------------------- guard
 
-def peer_port_probe(node, timeout=3):
+def peer_port_probe(node, timeout=3, strict=False):
     """Ask the peer's *peer* port which cluster it belongs to. Returns the cluster ID (hex) or None.
 
     A learner that was started while its lead is down serves no client at all, so its client port cannot say
@@ -933,18 +982,23 @@ def peer_port_probe(node, timeout=3):
     try:
         ctx = ssl.create_default_context(cafile=os.path.join(node.mnt, "ca.crt"))
         ctx.load_cert_chain(os.path.join(node.mnt, "node.crt"), os.path.join(node.mnt, "node.key"))
-        c = http.client.HTTPSConnection(host.strip("[]"), int(port), context=ctx, timeout=timeout)
-        c.request("GET", "/members")
-        r = c.getresponse()
-        r.read()
-        cid = r.getheader("X-Etcd-Cluster-ID")
-        c.close()
-        return cid.lstrip("0") if r.status == 200 and cid else None
-    except (OSError, http.client.HTTPException, ValueError):
-        return None
+        with contextlib.closing(http.client.HTTPSConnection(host.strip("[]"), int(port), context=ctx,
+                                                         timeout=timeout)) as c:
+            c.request("GET", "/members")
+            r = c.getresponse()
+            cid = r.getheader("X-Etcd-Cluster-ID")
+            if r.status == 200 and cid and re.fullmatch("[0-9a-fA-F]{1,16}", cid) and int(cid, 16):
+                return cid.lstrip("0").lower()
+            if strict:
+                die("the peer port answered without a valid cluster identity. Inspect both nodes.", 1)
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        if strict and not (isinstance(exc, socket.timeout) or getattr(exc, "errno", None) in
+                           (errno.ECONNREFUSED, errno.ETIMEDOUT, errno.ENETUNREACH, errno.EHOSTUNREACH)):
+            die("cannot validate the peer port (%s). Inspect TLS, addressing and both nodes." % exc, 1)
+    return None
 
 
-def guard(node, wait_peer=0):
+def guard(node, wait_peer=0, fence=None):
     """May this node's etcd start? Returns (yes or no, the reason).
 
     The danger it is for: with one voting member, an old lead that comes back alone has its quorum of one and
@@ -958,14 +1012,20 @@ def guard(node, wait_peer=0):
     def ask():
         try:
             return facts(node, "peer", timeout=3), gen_record(node, "peer", timeout=3)
+        except InvalidReply as e:
+            return None, e
         except EtcdError as e:
             return None, e.msg
     peer, rec = ask()
+    if isinstance(rec, InvalidReply):
+        return False, str(rec)
     cid = None if peer else peer_port_probe(node)
     t0 = time.monotonic()
     while peer is None and not cid and time.monotonic() - t0 < wait_peer:
         time.sleep(2)
         peer, rec = ask()
+        if isinstance(rec, InvalidReply):
+            return False, str(rec)
         cid = None if peer else peer_port_probe(node)
     if peer is None:
         if cid and cid == st.get("cluster_id"):
@@ -976,13 +1036,13 @@ def guard(node, wait_peer=0):
                            "(%s; this node: %s). Not starting. See `etcdduet status` on the peer" % (rec, cid, st.get("cluster_id")))
         if st["role"] == "follow":
             return True, "the peer is unreachable (%s). This node is a learner: alone it accepts no write, so it may start" % rec
-        if not st.get("had_follower"):
-            return True, "the peer is unreachable (%s); no follow has joined this lead yet, so it may start" % rec
-        if st.get("when_peer_unreachable") == "start":
-            return True, ("the peer is unreachable (%s). Starting anyway (--when-peer-unreachable start): if the peer "
-                          "was promoted while this node was away, there are two clusters now" % rec)
-        return False, ("the peer is unreachable (%s), so nobody can say whether it was promoted while this node was away. "
-                       "Not starting. If you know the peer was not promoted: `etcdduet up --when-peer-unreachable start`" % rec)
+        # A lead cannot infer that it never had a learner from a stale
+        # status cache. Ignore legacy persistent startup overrides, too.
+        if st["role"] == "lead" and valid_fence(fence):
+            require_peer_down(node)
+            return True, "isolated lead start explicitly confirmed under %s for this invocation only" % fence
+        return False, ("the peer cannot confirm the generation (%s). Inspect both nodes. Only after fencing "
+                       "the peer, use `etcdduet up --when-peer-unreachable start --peer-fenced RECORD`." % rec)
     pgen = int(rec.get("gen") or 0)
     if peer["role"] == "lead" and rec.get("lead") != node.member() and (pgen > int(st.get("gen", 0)) or peer["cluster_id"] != st.get("cluster_id")):
         return False, ("the peer leads generation %d (cluster %s) since %s; this node holds generation %d (cluster %s). "
@@ -991,13 +1051,14 @@ def guard(node, wait_peer=0):
     if peer["role"] == "lead" and st["role"] == "lead":
         return False, ("the peer is a lead too (generation %d, cluster %s). Run `etcdduet rejoin` on the node whose "
                        "data you give up" % (pgen, peer["cluster_id"]))
+    if st["role"] == "lead" and (peer["role"] != "follow" or peer["cluster_id"] != st.get("cluster_id")
+                                    or pgen != st.get("gen") or rec.get("lead") != node.member()):
+        return False, "the peer does not confirm the expected pair, leader and generation. Inspect both nodes."
     return True, "the peer answers as %s of generation %d; this node may start as %s" % (peer["role"], pgen, st["role"])
 
 
 def cmd_guard(args):
     node = Node(args)
-    if args.when_peer_unreachable:
-        node.st["when_peer_unreachable"] = args.when_peer_unreachable
     ok, reason = guard(node, args.wait_peer)
     say(("OK: " if ok else "REFUSED: ") + reason)
     return 0 if ok else 1
@@ -1241,81 +1302,101 @@ def prefix_end(p):
     return None
 
 
-def pages(node, where, prefix, rev, keys_only, page):
-    """Yield lists of (key, record) in key order, read from that member's own copy at one revision.
+def range_records(reply, start, revision, endpoint, limit):
+    """Fail closed on an incomplete response, a different member, or an invalid cursor."""
+    try:
+        header = reply["header"]
+        current = header["revision"]
+        if (type(current) is not int or current < revision or type(header["member_id"]) is not int
+                or type(header["cluster_id"]) is not int or header["member_id"] != endpoint["member_id"]
+                or header["cluster_id"] != int(endpoint["cluster_id"], 16)):
+            raise ValueError
+        kvs, more, count = reply.get("kvs", []), reply.get("more", False), reply.get("count", 0)
+        if (not isinstance(kvs, list) or type(count) is not int or type(more) is not bool
+                or len(kvs) > limit or count < len(kvs) or more != (count > len(kvs)) or (more and not kvs)):
+            raise ValueError
+        rows = []
+        for kv in kvs:
+            key = base64.b64decode(kv["key"], validate=True)
+            if not key or key < start or (rows and key <= rows[-1][0]):
+                raise ValueError
+            value = base64.b64decode(kv.get("value", ""), validate=True)
+            numbers = (kv["mod_revision"], kv["create_revision"], kv["version"], kv.get("lease", 0))
+            if (any(type(n) is not int for n in numbers)
+                    or not 0 < numbers[1] <= numbers[0] <= revision or numbers[2] < 1):
+                raise ValueError
+            rows.append((key, (value,) + numbers))
+        return rows, more
+    except (KeyError, AttributeError, TypeError, ValueError, IndexError):
+        raise EtcdError("verify", "incomplete or inconsistent range response. Check member identities and revision.")
 
-    A learner refuses the hash RPC (HashKV), so the keys themselves are read: serializable, at --rev, a page at
-    a time. The next page starts at a key of this page, passed on etcdctl's command line; a key that cannot be
-    an argument (NUL byte, not UTF-8) is never used as a start, the page grows instead.
-    """
+
+def pages(node, where, prefix, rev, keys_only, page, endpoint):
+    """Read at one revision. Always overlap pages at a known key and check the overlap."""
     end = prefix_end(prefix) if prefix else None
+    if end is not None and not argv_safe(end):
+        end = None     # e.g. U+00FF encoded as c3 bf has exclusive upper bound c3 c0
     start, done, limit = prefix, None, page
     while True:
-        argv = ["get", "--consistency=s", "--limit=%d" % limit]
-        if rev:
-            argv.append("--rev=%d" % rev)
+        argv = ["get", "--consistency=s", "--limit=%d" % limit, "--rev=%d" % rev]
         if keys_only:
             argv.append("--keys-only")
         if end is None:
             argv += ["--from-key", "--", start.decode("utf-8")]
         else:
             argv += ["--", start.decode("utf-8"), end.decode("utf-8")]
-        j = node.ctl(where, *argv, timeout=120)
-        kvs = j.get("kvs") or []
+        rows, more = range_records(node.ctl(where, *argv, timeout=120), start, rev, endpoint, limit)
+        if done is not None and (not rows or rows[0][0] != start):
+            raise EtcdError(where, "missing page boundary during verification")
         out, last_safe = [], None
-        for kv in kvs:
-            k = base64.b64decode(kv.get("key", ""))
-            if argv_safe(k):
-                last_safe = k
-            if done is not None and k <= done:
-                continue
-            out.append((k, (kv.get("value", ""), int(kv.get("mod_revision", 0)), int(kv.get("create_revision", 0)),
-                            int(kv.get("version", 0)), int(kv.get("lease", 0)))))
-        more = bool(j.get("more"))
+        for key, values in rows:
+            if not key.startswith(prefix):
+                if end is not None:
+                    raise EtcdError(where, "key outside the requested verification prefix")
+                more = False
+                break
+            if argv_safe(key):
+                last_safe = key
+            if done is None or key > done:
+                out.append((key, values))
         if more and (last_safe is None or (done is not None and last_safe <= done)):
-            limit *= 2          # no key on this page can start the next one: read a longer page from the same start
+            # argv cannot carry binary boundaries. Expand this one page until an
+            # overlapping UTF-8 key is available, or the final page is reached.
+            limit *= 2
             continue
         if out:
             done = out[-1][0]
             yield out
         if not more:
             return
-        if last_safe != done:
-            done_from = last_safe       # keys after last_safe come again on the next page and are skipped by `done`
-        else:
-            done_from = done
-        start, limit = done_from, page
+        start, limit = last_safe, max(page, 2)
 
 
-def stream(node, where, prefix, rev, keys_only, page):
-    """The same pages, fetched by a thread one page ahead, so both nodes are read at the same time."""
-    q = queue.Queue(maxsize=2)
-
-    def work():
-        try:
-            for pg in pages(node, where, prefix, rev, keys_only, page):
-                q.put(pg)
-            q.put(None)
-        except BaseException as e:      # handed to the reader
-            q.put(e)
-    threading.Thread(target=work, daemon=True).start()
+def stream(pool, source):
+    """Keep one request ahead, without blocking an abandoned reader on an output queue."""
+    future = pool.submit(next, source, None)
     while True:
-        pg = q.get()
+        pg = future.result()
         if pg is None:
             return
-        if isinstance(pg, BaseException):
-            raise pg
-        for item in pg:
-            yield item
+        future = pool.submit(next, source, None)
+        yield from pg
 
 
 def show_key(k):
     return k.decode("utf-8", "backslashreplace")
 
 
-def compare(node, prefix, rev, keys_only, page, same_cluster, limit):
-    sa = stream(node, "local", prefix, rev, keys_only, page)
-    sb = stream(node, "peer", prefix, rev, keys_only, page)
+def compare(node, prefix, rev, keys_only, page, same_cluster, limit, me, peer):
+    # Two independent clusters cannot share a revision. Pin each side
+    # separately for a diagnostic comparison, which always exits nonzero.
+    a = pages(node, "local", prefix, rev or me["revision"], keys_only, page, me)
+    b = pages(node, "peer", prefix, rev or peer["revision"], keys_only, page, peer)
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        return compare_streams(stream(pool, a), stream(pool, b), same_cluster, limit)
+
+
+def compare_streams(sa, sb, same_cluster, limit):
     r = {"keys": 0, "only_here": 0, "only_peer": 0, "differ": 0, "examples": []}
 
     def note(kind, k, detail=""):
@@ -1344,21 +1425,74 @@ def verify_hash(node, me, peer, rev):
     """Compare etcd's own history hash. The lead answers HashKV; the learner refuses it, so the learner's whole
     database is fetched as a snapshot (which a learner does serve) and hashed with etcdutl."""
     lead_w, follow_w = ("local", "peer") if me["role"] == "lead" else ("peer", "local")
-    f = "%s/etcdduet-verify.db" % DATA
-    t0 = time.monotonic()
-    node.ctl(follow_w, "snapshot", "save", f, timeout=600, text=True)
-    t_snap = time.monotonic() - t0
-    j = node.ctl(lead_w, "endpoint", "hashkv", "--rev=%d" % rev, timeout=120)
-    h = (j[0] if isinstance(j, list) and j else {}).get("HashKV") or {}
-    p = node.run("exec", node.name, "etcdutl", "hashkv", f, "--rev=%d" % rev, "-w", "json")
-    if p.returncode != 0:
-        raise EtcdError("etcdutl hashkv", why(p))
-    u = json.loads(p.stdout.decode())
-    u = u[0] if isinstance(u, list) else u
+    lead = me if lead_w == "local" else peer
+    # Never reuse a predictable filename in the service data volume. The
+    # short-lived client sees the node network and read-only credentials.
+    # etcdutl opens the disposable database for writing even for hashkv.
+    # It sees only the scratch directory, without network or credentials.
+    f = "/duet-verify/verify.db"
+    try:
+        with tempfile.TemporaryDirectory(prefix=".verify-", dir=node.conf) as scratch:
+            label = ",z" if node.z() else ""
+            mount = scratch + ":/duet-verify:"
+            run = ["run", "--rm", "--pull=never"] + node.container_user()
+            take = (run + ["--network", "container:" + node.name, "-v", mount + "rw" + label]
+                    + node.mounts(data=False) + node.ctl_env(node.endpoint(follow_w))
+                    + [node.st["image"], "etcdctl", "--command-timeout=600s", "snapshot", "save", f])
+            t0 = time.monotonic()
+            p = node.run(*take, timeout=620)
+            if p.returncode:
+                raise EtcdError("learner snapshot", why(p))
+            t_snap = time.monotonic() - t0
+            expected = peer if follow_w == "peer" else me
+            actual = facts(node, follow_w)
+            if (actual["role"] != "follow" or actual["errors"] or actual["revision"] < rev
+                    or any(actual[k] != expected[k] for k in ("member_id", "cluster_id"))):
+                raise InvalidReply("learner", "membership or revision changed while taking the snapshot")
+            j = node.ctl(lead_w, "endpoint", "hashkv", "--rev=%d" % rev, timeout=120)
+            h, header = endpoint_reply(j, "HashKV", "lead")
+            if (header["member_id"] != lead["member_id"] or "%x" % header["cluster_id"] != lead["cluster_id"]
+                    or header["revision"] < rev):
+                raise InvalidReply("lead", "history hash returned by a different member or revision")
+            inspect = run + ["--network", "none", "-v", mount + "rw" + label, node.st["image"],
+                             "etcdutl", "hashkv", f, "--rev=%d" % rev, "-w", "json"]
+            p = node.run(*inspect, timeout=620)
+            if p.returncode:
+                raise EtcdError("etcdutl hashkv", why(p))
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise EtcdError("verify", "could not use private snapshot storage (%s)" % type(exc).__name__)
+    try:
+        u = json.loads(p.stdout.decode())
+        if isinstance(u, list):
+            u, = u
+        if not isinstance(u, dict):
+            raise ValueError
+    except (ValueError, RecursionError):
+        raise InvalidReply("etcdutl hashkv", "invalid learner hash response")
     return {"lead": {"hash": h.get("hash"), "compact_revision": h.get("compact_revision", 0), "hash_revision": h.get("hash_revision")},
             "follow": {"hash": u.get("hash"), "compact_revision": u.get("compactRevision", u.get("compact_revision", 0)),
                        "hash_revision": u.get("hashRevision", u.get("hash_revision"))},
-            "snapshot_s": round(t_snap, 2), "file": f}
+            "snapshot_s": round(t_snap, 2), "file": None}
+
+
+def verification_members(me, peer):
+    identity = tuple((e["cluster_id"], e["member_id"]) for e in (me, peer))
+    for endpoint in (me, peer):
+        if (endpoint["cluster_id"] in ("", "0") or endpoint["member_id"] <= 0
+                or endpoint["revision"] <= 0 or endpoint.get("errors")):
+            raise EtcdError("verify", "both members must report an identity, a revision and no errors")
+    if identity[0] == identity[1]:
+        raise EtcdError("verify", "both addresses identify the same member")
+    return identity
+
+
+def validate_history(result, revision):
+    for side in ("lead", "follow"):
+        h = result.get(side)
+        if (not isinstance(h, dict) or type(h.get("hash")) is not int or not 0 <= h["hash"] < 2 ** 32
+                or type(h.get("hash_revision")) is not int or h["hash_revision"] != revision
+                or type(h.get("compact_revision")) is not int or not -1 <= h["compact_revision"] <= revision):
+            raise EtcdError("verify", "missing hash or inconsistent hash revision from the %s" % side)
 
 
 def cmd_verify(args):
@@ -1366,24 +1500,48 @@ def cmd_verify(args):
     if not node.running():
         die("container %s is not running; `verify` reads this node and the peer" % node.name, 1)
     prefix = (args.prefix or "").encode("utf-8")
-    deadline = time.monotonic() + args.wait
+    started = time.monotonic()
+    deadline = started + args.wait
+    target = identity = None
     while True:
         try:
             me, peer = both(facts, node)
+            current = verification_members(me, peer)
+            if identity is not None and identity != current:
+                raise EtcdError("verify", "membership changed during comparison. Check both nodes and start again.")
+            identity = current
         except EtcdError as e:
             die("cannot compare: %s" % e, 2)
         same = me["cluster_id"] == peer["cluster_id"]
         rev = min(me["revision"], peer["revision"]) if same else 0
+        # Freeze the first high-water mark. Waiting for two moving heads to
+        # be equal can starve under load. An old common prefix proves too little.
+        if same and target is None:
+            target = max(me["revision"], peer["revision"])
+        if same and rev < target:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(0.25, remaining))
+                continue
+            if args.json:
+                say(json.dumps(dict(identical=False, same_cluster=True, reason="lag", target_revision=target,
+                                    local_revision=me["revision"], peer_revision=peer["revision"], revision=None,
+                                    seconds=round(time.monotonic() - started, 2))))
+            else:
+                say("BEHIND: need revision %d on both nodes. This node is at %d, the peer at %d. "
+                    "No comparison made. Check replication before retrying." % (target, me["revision"], peer["revision"]))
+            return 1
         t0 = time.monotonic()
         try:
             if args.hash:
-                if not same or "lead" not in (me["role"], peer["role"]):
+                if not same or {me["role"], peer["role"]} != {"lead", "follow"}:
                     die("--hash compares the lead with its own follow; these two are not such a pair. See `etcdduet status`.", 1)
                 h = verify_hash(node, me, peer, rev)
+                validate_history(h, rev)
                 el = time.monotonic() - t0
                 equal = h["lead"]["hash"] == h["follow"]["hash"] and h["lead"]["compact_revision"] == h["follow"]["compact_revision"]
                 if args.json:
-                    say(json.dumps(dict(h, identical=equal, revision=rev, seconds=round(el, 2))))
+                    say(json.dumps(dict(h, identical=equal, revision=rev, target_revision=target, seconds=round(el, 2))))
                 elif equal:
                     c = h["lead"]["compact_revision"]
                     say("IDENTICAL: history hash %s at revision %d, %s, on both nodes (%.1f s, of which %.1f s to fetch the follow's database)"
@@ -1400,17 +1558,17 @@ def cmd_verify(args):
                 else:
                     say("DIFFERENT: history hash at revision %d is %s on the lead and %s on the follow" % (rev, h["lead"]["hash"], h["follow"]["hash"]))
                 return 0 if equal else 1
-            r = compare(node, prefix, rev, args.keys_only, args.page, same, args.limit)
+            r = compare(node, prefix, rev, args.keys_only, args.page, same, args.limit, me, peer)
         except EtcdError as e:
             if "compacted" in e.msg and time.monotonic() < deadline:
                 continue        # the revision was compacted away while it was read: take a newer one
             die("cannot compare: %s" % e, 2)
         el = time.monotonic() - t0
         bad = r["only_here"] + r["only_peer"] + r["differ"]
-        if bad == 0 or time.monotonic() >= deadline:
+        if not same or bad == 0 or time.monotonic() >= deadline:
             break
         time.sleep(0.5)
-    r.update(identical=bad == 0 and same, same_cluster=same, revision=rev, seconds=round(el, 2))
+    r.update(identical=bad == 0 and same, same_cluster=same, revision=rev, target_revision=target, seconds=round(el, 2))
     if args.json:
         say(json.dumps(r))
         return 0 if r["identical"] else 1
@@ -1556,55 +1714,276 @@ def cmd_switch(args):
 
 # ---------------------------------------------------------------- promote
 
+# Each CLI is a standalone file, including in an offline bundle.
+PROMOTION_TTL = 300
+
+
+def promotion_options(parser):
+    parser.allow_abbrev = False
+    parser.add_argument("--plan", action="store_true",
+                        help="review the candidate and issue a one-use confirmation code valid for five minutes")
+    parser.add_argument("--confirm", metavar="CODE", help="use the code printed by promote --plan")
+    parser.add_argument("--peer-fenced", metavar="RECORD",
+                        help="attest that the old writer is isolated, giving the incident or change ID")
+
+
+def promotion_time():
+    # The preview and confirmation run in separate processes. Python 3.9 on
+    # macOS measures monotonic() relative to the start of each process.
+    steady = time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1_000_000_000
+    return int(time.time()), steady
+
+
+def valid_fence(record):
+    return (re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}", record or "")
+            and record.lower() not in ("yes", "true", "ok", "no", "false", "none", "record"))
+
+
+def promotion_gate(args, state):
+    """Called under operation_lock. This records human intent. Only an external fence isolates a peer."""
+    if args.plan:
+        if args.accept_data_loss or args.confirm is not None or args.peer_fenced is not None:
+            die("review the plan separately from confirming it", 1)
+    else:
+        if (not args.accept_data_loss or not re.fullmatch("[0-9a-f]{24}", args.confirm or "")
+                or not valid_fence(args.peer_fenced)):
+            die("nothing changed. Review `promote --plan` first. Independently isolate the old writer, then "
+                "supply --confirm CODE --peer-fenced RECORD --accept-data-loss.", 1)
+    directory = os.path.expanduser("~/.cache/etcdduet/recovery")
+    path = os.path.join(directory, hashlib.sha256(args.name.encode()).hexdigest() + ".json")
+    encoded = json.dumps([1, args.name, state], sort_keys=True, separators=(",", ":"), allow_nan=False)
+    fingerprint = hashlib.sha256(encoded.encode()).hexdigest()
+    try:
+        if args.plan:
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+        root = os.lstat(directory)
+        if not stat.S_ISDIR(root.st_mode) or root.st_uid != os.geteuid() or stat.S_IMODE(root.st_mode) != 0o700:
+            die("unsafe recovery directory, expected a private directory owned by this user", 1)
+        if args.plan:
+            code = secrets.token_hex(12)
+            wall, steady = promotion_time()
+            write_private(path, json.dumps(dict(code=code, wall=wall, steady=steady, state=fingerprint)) + "\n")
+            say("No role changed. Independently fence the old writer and prevent it from restarting.")
+            say("A connection failure does not prove isolation. Keep application writes stopped.")
+            say("Confirmation code: %s" % code)
+            say("Valid once for five minutes on this node with the same options. A new plan replaces this one.")
+            return False
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600 or not 0 < info.st_size <= 1024):
+                die("unsafe confirmation file", 1)
+            saved = json.loads(os.read(fd, 1025))
+        finally:
+            os.close(fd)
+        wall, steady = promotion_time()
+        if (not isinstance(saved, dict) or saved.get("code") != args.confirm
+                or saved.get("state") != fingerprint
+                or type(saved.get("wall")) is not int or not 0 <= wall - saved["wall"] < PROMOTION_TTL
+                or type(saved.get("steady")) is not int or not 0 <= steady - saved["steady"] < PROMOTION_TTL):
+            die("confirmation expired, invalid or for different state. Inspect both nodes and make a new plan.", 1)
+        # Consume durably before touching the service, including on failed attempts.
+        if not os.path.samestat(info, os.lstat(path)):
+            die("confirmation changed during review", 1)
+        os.unlink(path)
+        root_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(root_fd)
+        finally:
+            os.close(root_fd)
+    except (OSError, ValueError, RecursionError) as exc:
+        die("cannot create or consume confirmation (%s). Check private storage and run `promote --plan`." % exc, 1)
+    say("Operator reported the old writer fenced under %s. Rechecking before recovery." % args.peer_fenced)
+    return True
+
+
+def require_peer_down(node):
+    peer, why_peer = try_facts(node, "peer", timeout=3)
+    if peer:
+        die("the peer still answers. Use `etcdduet switch` for a planned change.", 1)
+    if "context deadline exceeded" not in why_peer and "connection refused" not in why_peer.lower():
+        die("cannot establish a network outage (%s). Verify peer access." % why_peer, 1)
+    if peer_port_probe(node, strict=True):
+        die("the peer port still answers. Verify isolation independently before recovery.", 1)
+
+
+def recovery_process(node):
+    p = node.run("container", "inspect", "--format",
+                 "{{.Id}}|{{.State.Status}}|{{.State.StartedAt}}|{{.HostConfig.AutoRemove}}|"
+                 "[{{.HostConfig.RestartPolicy.Name}}]", node.name, timeout=30)
+    if p.returncode:
+        listing = node.run("container", "ls", "-a", "--format", "{{.Names}}", timeout=30)
+        if not listing.returncode and node.name not in listing.stdout.decode().splitlines():
+            return None
+        die("cannot confirm whether the learner is stopped", 1)
+    text = p.stdout.decode("utf-8", "replace")
+    parts = text.rstrip("\n").split("|")
+    # Podman 4.9 reports an unset (no restart) policy as an empty string.
+    # Require both delimiters so truncated output cannot look like that default.
+    if len(parts) == 5:
+        if parts[4] == "[no]" or (node.rt == "podman" and parts[4] == "[]"):
+            parts[4] = "no"
+        else:
+            die("unexpected restart policy. Check the learner and its supervisor before recovery.", 1)
+    if (len(text.splitlines()) != 1 or len(parts) != 5 or not re.fullmatch("[a-f0-9]{64}", parts[0])
+            or not parts[2] or parts[3] not in ("false", "true")):
+        die("cannot confirm the learner's container identity", 1)
+    return parts
+
+
+def unit_details(node):
+    fields = "ActiveState,Id,UnitFileState,LoadState,SubState,MainPID,InvocationID,Job,Restart"
+    try:
+        p = subprocess.run(["systemctl", "--user", "show", "--property=" + fields, node.name + ".service"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
+        lines = p.stdout.decode().splitlines()
+        values = dict(line.split("=", 1) for line in lines)
+        if p.returncode == 0 and len(lines) == len(values) and set(values) == set(fields.split(",")):
+            return values
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    die("cannot read the learner's systemd user unit. Do not switch recovery modes.", 1)
+
+
+def unit_matches(node, details):
+    return (details["Id"] == node.name + ".service" and details["LoadState"] == "loaded"
+            and details["UnitFileState"] == "generated" and not details["Job"]
+            and details["Restart"] in ("no", "on-failure"))
+
+
+def unit_owner(node, process):
+    """Bind the plan to the user manager invocation that owns this exact Podman monitor."""
+    details = unit_details(node)
+    if (not unit_matches(node, details) or details["ActiveState"] != "active"
+            or details["SubState"] != "running" or not re.fullmatch(r"[1-9][0-9]*", details["MainPID"])
+            or not re.fullmatch(r"[a-f0-9]{32}", details["InvocationID"])):
+        die("check the generated, running Quadlet and any pending systemd jobs before recovery", 1)
+    p = node.run("container", "inspect", "--format", "{{.State.ConmonPid}}", process[0], timeout=15)
+    if p.returncode or p.stdout.strip() != details["MainPID"].encode():
+        die("the Podman monitor does not match the systemd unit. No unit stopped.", 1)
+    return details["InvocationID"]
+
+
+def unit_inactive(node, invocation):
+    details = unit_details(node)
+    if (not unit_matches(node, details) or details["ActiveState"] != "inactive" or details["SubState"] != "dead"
+            or details["MainPID"] != "0" or details["InvocationID"] not in ("", invocation)):
+        die("cannot confirm that the original Quadlet stopped and stayed inactive. Inspect both nodes.", 1)
+
+
+def stop_unit(node, process, invocation):
+    if unit_owner(node, process) != invocation:
+        die("the learner's unit was replaced. Inspect the running process and re-plan.", 1)
+    try:
+        p = subprocess.run(["systemctl", "--user", "stop", node.name + ".service"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
+    except (OSError, subprocess.TimeoutExpired):
+        die("cannot confirm systemd shutdown. Inspect the process before retrying.", 1)
+    if p.returncode:
+        die("systemd failed to stop the learner. Inspect the unit before retrying.", 1)
+    unit_inactive(node, invocation)
+    if recovery_process(node) is not None:
+        die("a container remains after Quadlet shutdown. Inspect the learner before recovery.", 1)
+    node.forget()
+
+
+def snapshot_position(node, path):
+    p = node.util("snapshot", "status", path, "-w", "json")
+    if p.returncode:
+        die("cannot inspect %s (%s). No new cluster started." % (path, why(p)), 1)
+    try:
+        info = json.loads(p.stdout.decode())
+        fields = ("hash", "revision", "totalKey")
+        if not all(type(info[k]) is int and info[k] >= 0 for k in fields) or info["revision"] < 1:
+            raise ValueError
+        return {k: info[k] for k in fields}
+    except (KeyError, TypeError, ValueError):
+        die("missing hash, revision or key count in snapshot status", 1)
+
+
+def recovery_view(node, args):
+    st = node.st
+    if (not st.get("initialised") or st.get("role") != "follow" or not st.get("cluster_id")
+            or st.get("name") != args.name or st["advertise"] == st["peer"]
+            or type(st.get("gen")) is not int or st["gen"] < 1 or st.get("dir") not in st.get("dirs", [])
+            or not re.fullmatch(r"gen-[0-9]+(?:\.[0-9]+)?", st["dir"])):
+        die("only a configured learner may be recovered. Check membership and generation.", 1)
+    process = recovery_process(node)
+    unit = None
+    if args.quadlet:
+        if (args.from_db or node.rt != "podman" or not process or process[1] != "running"
+                or process[3:] != ["true", "no"]):
+            die("--quadlet requires a live learner managed by a Podman user unit and cannot use --from-db", 1)
+        unit = unit_owner(node, process)
+    elif process and process[3:] != ["false", "no"]:
+        die("automatic removal or restart enabled. Use --quadlet only for a running managed learner.", 1)
+    if args.from_db:
+        if process and process[1] not in ("exited", "stopped"):
+            die("--from-db requires a stopped learner. Inspect the live copy first.", 1)
+        position = snapshot_position(node, "%s/%s/member/snap/db" % (DATA, st["dir"]))
+    else:
+        if not process or process[1] != "running":
+            die("the learner is not running. Review the separate --from-db procedure for a stopped learner.", 1)
+        current = facts(node, "local")
+        record = gen_record(node, "local")
+        if (current["role"] != "follow" or not current["learner"] or current["member_id"] < 1
+                or current["cluster_id"] != st["cluster_id"] or current["revision"] < 1
+                or not 0 < current["applied"] <= current["raft_index"]
+                or record.get("gen") != st["gen"] or record.get("lead") != st["peer"]):
+            die("the live learner does not confirm its role, cluster and generation. Inspect both nodes.", 1)
+        position = {k: current[k] for k in ("member_id", "revision", "term", "raft_index", "applied")}
+    if not 0 <= args.bump_revision < 2 ** 63 - position["revision"] - 1:
+        die("revision bump would exceed the usable range", 1)
+    return dict(settings=st, runtime=node.rt, process=process, position=position,
+                bump=args.bump_revision, from_db=args.from_db, unit=unit)
+
+
 def cmd_promote(args):
     node = Node(args)
     st = node.st
-    me, why_me = (try_facts(node, "local") if node.running() else (None, "container %s is not running" % node.name))
-    if me and me["role"] == "lead":
-        say("this node is already a lead; nothing to do")
-        return 0
-    if me and me["role"] == "voter":
-        die("this node is a voting member without the leadership: a `switch` stopped half way. `promote` is for a follow\n"
-            "  whose lead is gone. If the other node is gone for good, see docs/design.md, \"a switch that stopped half way\".", 1)
-    peer, why_peer = try_facts(node, "peer", timeout=3)
-    if peer and peer["role"] == "lead" and not args.force:
-        die("the lead is reachable. `etcdduet switch` changes roles without losing a write.\n"
-            "  (--force promotes anyway and leaves two clusters.)", 1)
-    if st.get("role") != "follow" and not me:
-        die("this node was last a %s, not a follow; there is nothing to promote" % st.get("role"), 1)
-    if me:
-        say("this node: %s" % describe(me, gen_record(node, "local")))
-        mark = get_key(node, "local", KEY_MARK)
-        if mark:
-            say("the lead's last `etcdduet status` marker that arrived here was written at %s" % mark.split()[0])
+    require_peer_down(node)
+    view = recovery_view(node, args)
+    pos = view["position"]
+    say("Candidate %s (%s), peer %s, cluster %s generation %s" %
+        (node.name, st["advertise"], st["peer"], st["cluster_id"], st["gen"]))
+    say("Recovery source: %s, revision %d, requested bump %d" %
+        ("stopped database" if args.from_db else "live learner", pos["revision"], args.bump_revision))
+    if args.from_db:
+        say("Database hash %d, %d keys. Direct recovery skips the snapshot checksum and may omit unapplied WAL entries."
+            % (pos["hash"], pos["totalKey"]))
     else:
-        say("this node: etcd does not answer (%s). A learner that was restarted without its lead serves nothing;" % why_me)
-        say("its database file %s/%s/member/snap/db is used as it is on disk." % (st["data"], st["dir"]))
-    say("the lead: %s" % ("reachable, %s" % describe(peer) if peer else "unreachable (%s)" % why_peer))
-    say("A learner receives the lead's writes after they are acknowledged to the client. Writes the lead accepted")
-    say("after the last one that arrived here are not on this node, and this node cannot know how many there are.")
-    say("They are lost to the pair when this node takes over. Promoting creates a new cluster from this node's copy:")
-    say("a new cluster ID, every watch has to be opened again, and the revision moves forward by %d." % args.bump_revision)
-    if not args.accept_data_loss:
-        say("Nothing changed. Run again with --accept-data-loss to promote this node.")
-        return 1
+        say("Learner %x has applied Raft index %d of %d." % (pos["member_id"], pos["applied"], pos["raft_index"]))
+    if view["unit"]:
+        say("Confirmation will stop %s.service through the user manager after the live snapshot." % node.name)
+        say("The new lead will run outside systemd. Keep automatic starts suspended until both nodes agree.")
+    say("Acknowledged writes may be missing. Clients must reconnect and create new watches on the new cluster.")
+    if not promotion_gate(args, view):
+        return 0
+    require_peer_down(node)
+    if recovery_view(Node(args), args) != view:
+        die("the recovery source changed. Inspect both nodes and re-plan.", 1)
     t0 = time.monotonic()
-    gen = int(st.get("gen", 0)) + 1
-    snap = "%s/promote-g%d.db" % (DATA, gen)
-    how, src, skip = "snapshot", snap, []
-    if me:
-        try:
-            node.ctl("local", "snapshot", "save", snap, timeout=600, text=True)
-        except EtcdError as e:
-            say("could not take a snapshot from the running learner (%s); using its database file instead" % e.msg)
-            me = None
-    node.stop()
-    if not me:
-        how, src, skip = "database file", "%s/%s/member/snap/db" % (DATA, st["dir"]), ["--skip-hash-check"]
-    p = node.util("snapshot", "status", src, "-w", "json")
-    if p.returncode != 0:
-        die("cannot read %s: %s\n  This node was not changed; its container is stopped." % (src, why(p)), 1)
-    info = json.loads(p.stdout.decode())
+    gen = st["gen"] + 1
+    if args.from_db:
+        how, src = "database file", "%s/%s/member/snap/db" % (DATA, st["dir"])
+        skip = ["--skip-hash-check"]
+        info = pos
+    else:
+        how, src = "snapshot", "%s/promote-g%d-%s.db" % (DATA, gen, secrets.token_hex(8))
+        skip = []
+        # Never silently fall back to a database file after a failed snapshot.
+        node.ctl("local", "snapshot", "save", src, timeout=600, text=True)
+        info = snapshot_position(node, src)
+        if info["revision"] != pos["revision"]:
+            die("the snapshot revision changed after review. Leave the learner running and re-plan.", 1)
+        require_peer_down(node)
+        if recovery_view(Node(args), args) != view:
+            die("learner changed during snapshot. Inspect both nodes and re-plan.", 1)
+        if view["unit"]:
+            stop_unit(node, view["process"], view["unit"])
+        else:
+            node.stop(expected_id=view["process"][0])
     d = node.new_dir(gen)
     token = node.new_token(gen)
     bump = ["--bump-revision", str(args.bump_revision), "--mark-compacted"] if args.bump_revision else []
@@ -1614,11 +1993,31 @@ def cmd_promote(args):
                   "--initial-cluster-token", token, *(skip + bump))
     if p.returncode != 0:
         die("etcdutl snapshot restore failed: %s\n  This node was not changed; its container is stopped. `etcdduet up` starts it as it was." % why(p), 1)
+    require_peer_down(node)
+    if Node(args).st != st:
+        die("local settings changed during restore. No new cluster started.", 1)
+    stopped = recovery_process(node)
+    if args.from_db:
+        if stopped != view["process"] or snapshot_position(node, src) != pos:
+            die("the stopped database changed. No new cluster started.", 1)
+    elif view["unit"]:
+        unit_inactive(node, view["unit"])
+        if stopped is not None:
+            die("another container appeared after the unit stopped. No new cluster started.", 1)
+    elif not stopped or stopped[0] != view["process"][0] or stopped[1] not in ("exited", "stopped"):
+        die("the original learner is no longer safely stopped. No new cluster started.", 1)
     old = st["dir"]
     st.update(gen=gen, dir=d, dirs=st["dirs"] + [d], role="lead", had_follower=True)
     node.write_config(d, [node.member()], gen, token=token)
     node.save()
-    node.start()
+    # Never start a replacement that appeared under this name during restore.
+    if stopped:
+        launched = node.run("start", stopped[0], timeout=120)
+    else:
+        launched = node.run(*node.run_cmd()[1:], timeout=180)
+    node.forget()
+    if launched.returncode:
+        die("could not start the prepared lead. Keep clients isolated and check the runtime and generation.", 1)
     f = wait_member(node, args.start_timeout, "lead")
     put_gen(node, "local", gen, node.member(), "promote", {"from_revision": info.get("revision"), "bumped": args.bump_revision})
     st["cluster_id"] = f["cluster_id"]
@@ -1899,7 +2298,7 @@ def cmd_quadlet(args):
              "ExecStartPre=%s guard --name %s --conf %s --runtime podman --wait-peer 120" % (me, shlex.quote(node.name), shlex.quote(node.conf)),
              "# A follow that is sent the lead's database needs the lead to commit a write before it answers; `settle` sees to it.",
              "ExecStartPost=-%s settle --name %s --conf %s --runtime podman --wait 120" % (me, shlex.quote(node.name), shlex.quote(node.conf)),
-             "Restart=on-failure", "RestartSec=30", "TimeoutStartSec=300", "TimeoutStopSec=60", "",
+             "Restart=no", "TimeoutStartSec=300", "TimeoutStopSec=60", "",
              "[Install]", "WantedBy=default.target", ""]
     if any("\n" in line or "\r" in line for line in unit):
         die("a stored setting spans multiple lines. Check the node configuration")
@@ -1912,8 +2311,8 @@ def cmd_quadlet(args):
     write_private(path, text)
     say("wrote %s" % path)
     say("next: etcdduet down --name %s && systemctl --user daemon-reload && systemctl --user start %s.service" % (node.name, node.name))
-    say("promote and rejoin restart the container themselves with `podman`; stop the unit first when you use them,")
-    say("and start it again afterwards.")
+    say("For a live managed learner, use promote --plan --quadlet. Stop the old unit before rejoin.")
+    say("Both commands leave standalone containers. Verify both roles and use down before returning to systemd.")
     return 0
 
 
@@ -2103,7 +2502,8 @@ def main():
                                         "not PEER:PEER-PORT (NAT, container networks); `guard` asks it")
     p.add_argument("--etcd-option", action="append", help="one more etcd setting as NAME=VALUE, repeatable (configuration file names)")
     p.add_argument("--when-peer-unreachable", choices=["refuse", "start"],
-                   help="what a returning lead does when it cannot ask the peer (default refuse, see `guard`)")
+                   help="one-time lead startup decision (default refuse)")
+    p.add_argument("--peer-fenced", metavar="RECORD", help="incident or change ID for an isolated lead start")
     p.add_argument("--wait-peer", type=float, default=0, help="on a restart: seconds to keep asking an unreachable peer (default 0)")
     p.add_argument("--start-timeout", type=int, default=120, help="seconds to wait for etcd to start (default 120)")
     p.add_argument("--wait", type=float, default=120, help="seconds to wait for a learner to catch up (default 120)")
@@ -2120,7 +2520,7 @@ def main():
 
     p = sub.add_parser("guard", help="may this node's etcd start? asks the peer which generation it leads (exit 0 yes, 1 no)")
     node(p)
-    p.add_argument("--when-peer-unreachable", choices=["refuse", "start"], help="override the node's setting for this run")
+    p.add_argument("--when-peer-unreachable", choices=["refuse"], help=argparse.SUPPRESS)
     p.add_argument("--wait-peer", type=float, default=0, help="seconds to keep asking an unreachable peer (default 0)")
     p.set_defaults(fn=cmd_guard)
 
@@ -2146,7 +2546,7 @@ def main():
     p.add_argument("--keys-only", action="store_true", help="compare keys and their revisions without fetching the values")
     p.add_argument("--hash", action="store_true", help="compare etcd's history hash instead (fetches the follow's whole database)")
     p.add_argument("--page", type=int, default=2000, help="keys per request (default 2000)")
-    p.add_argument("--wait", type=float, default=0, help="keep comparing for up to this many seconds")
+    p.add_argument("--wait", type=float, default=5, help="seconds to retry lag or differences (default 5, zero for a single observation)")
     p.add_argument("--limit", type=int, default=10, help="differences to print (default 10)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_verify)
@@ -2163,7 +2563,11 @@ def main():
     p.add_argument("--bump-revision", type=int, default=BUMP,
                    help="move the revision forward by this much so that no revision the old lead gave out is given out again "
                         "(default %d; 0 keeps the revision and the watches' history)" % BUMP)
-    p.add_argument("--force", action="store_true", help="promote even though the lead is reachable")
+    promotion_options(p)
+    p.add_argument("--quadlet", action="store_true",
+                   help="hand a live Podman learner over from its generated systemd user unit after snapshotting")
+    p.add_argument("--from-db", action="store_true",
+                   help="use the stopped learner's raw database when no live snapshot is possible (can omit WAL entries)")
     p.add_argument("--start-timeout", type=int, default=120, help="seconds to wait for etcd to start (default 120)")
     p.set_defaults(fn=cmd_promote)
 
@@ -2235,13 +2639,20 @@ def main():
         ap.error("--name must be a container name")
     if args.cmd == "switch" and not 0 < args.timeout <= 3600:
         ap.error("switch: --timeout must be positive and at most 3600 seconds")
+    if args.cmd == "verify":
+        if args.page < 1 or args.limit < 0 or not 0 <= args.wait < float("inf"):
+            ap.error("verify: --page must be positive, --limit nonnegative and --wait finite and nonnegative")
+        if args.hash and (args.prefix or args.keys_only):
+            ap.error("verify: --hash covers all keys and values. Omit --prefix and --keys-only")
+    if args.cmd == "promote" and not 0 <= args.bump_revision < 2 ** 63:
+        ap.error("--bump-revision must fit a nonnegative signed 64-bit integer")
     if args.cmd == "check" and not 1 <= args.timeout <= 999:
         ap.error("check: --timeout must be between 1 and 999 seconds")
     if not args.cmd:
         ap.print_help()
         return 2
     try:
-        if args.cmd in ("up", "down", "quadlet", "status", "promote", "switch", "rejoin", "backup", "salvage", "settle", "guard") and not getattr(args, "dry_run", False):
+        if args.cmd in ("up", "down", "quadlet", "status", "verify", "promote", "switch", "rejoin", "backup", "salvage", "settle", "guard") and not getattr(args, "dry_run", False):
             key = args.name
             with operation_lock(key):
                 return args.fn(args)

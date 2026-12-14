@@ -1,0 +1,166 @@
+{
+  "schema": 1,
+  "engine": "etcd",
+  "tool": "etcdduet",
+  "guests": 2,
+  "separate_workers": true,
+  "transport": "WireGuard",
+  "os": "Rocky Linux 9.8",
+  "selinux": "Enforcing",
+  "runtime": "rootless Podman 5.8.2",
+  "supervisor": "none",
+  "drills": [
+    {
+      "source_sha256": "fa61374a7bdb2b536271ed9ad9c028a9a650b6c7696d7177139bf5555477bde6",
+      "killed": "2026-12-14T22:16:57+00:00",
+      "power_off_verified": "2026-12-14T22:17:11+00:00",
+      "seconds_before_initial_observation": 189,
+      "observations": [
+        {
+          "at": "2026-12-14T22:16:19+00:00",
+          "step": "baseline",
+          "writer": "a",
+          "role_and_health_checked_both": true,
+          "verified_both": true,
+          "matched_values_per_node": 1
+        },
+        {
+          "at": "2026-12-14T22:16:20+00:00",
+          "step": "connected",
+          "plan_refused": true,
+          "role_unchanged": true
+        },
+        {
+          "at": "2026-12-14T22:20:17+00:00",
+          "step": "writer_halted",
+          "role_unchanged": true,
+          "still_readable": true,
+          "check_exit": 1,
+          "peer_unavailable": true
+        },
+        {
+          "at": "2026-12-14T22:20:24+00:00",
+          "step": "missing_approval",
+          "promotion_refused": true,
+          "role_unchanged": true
+        },
+        {
+          "at": "2026-12-14T22:20:54+00:00",
+          "step": "review",
+          "role_unchanged": true
+        },
+        {
+          "at": "2026-12-14T22:21:47+00:00",
+          "step": "manual_confirmation",
+          "original_writer_off": true,
+          "operator_confirmed": true,
+          "prior_values_retained": 1,
+          "new_value_acknowledged": true,
+          "confirmation_to_new_write_s": 26.8
+        },
+        {
+          "at": "2026-12-14T22:25:48+00:00",
+          "step": "power_return",
+          "stale_containers_running": 0
+        },
+        {
+          "at": "2026-12-14T22:25:51+00:00",
+          "step": "manual_rejoin",
+          "elapsed_s": 3.76
+        },
+        {
+          "at": "2026-12-14T22:25:56+00:00",
+          "step": "post_rejoin",
+          "writer": "b",
+          "role_and_health_checked_both": true,
+          "verified_both": true,
+          "matched_values_per_node": 2
+        },
+        {
+          "at": "2026-12-14T22:26:01+00:00",
+          "step": "post_write",
+          "writer": "b",
+          "role_and_health_checked_both": true,
+          "verified_both": true,
+          "matched_values_per_node": 3
+        }
+      ]
+    },
+    {
+      "source_sha256": "aa6cd9aeb11a0aa275ea403407642a8d4e69882a23786431b9a6e2f840230c8c",
+      "killed": "2026-12-14T22:30:51+00:00",
+      "power_off_verified": "2026-12-14T22:31:06+00:00",
+      "seconds_before_initial_observation": 71,
+      "observations": [
+        {
+          "at": "2026-12-14T22:30:17+00:00",
+          "step": "baseline",
+          "writer": "a",
+          "role_and_health_checked_both": true,
+          "verified_both": true,
+          "matched_values_per_node": 1
+        },
+        {
+          "at": "2026-12-14T22:30:17+00:00",
+          "step": "connected",
+          "plan_refused": true,
+          "role_unchanged": true
+        },
+        {
+          "at": "2026-12-14T22:32:14+00:00",
+          "step": "writer_halted",
+          "role_unchanged": true,
+          "still_readable": true,
+          "check_exit": 1,
+          "peer_unavailable": true
+        },
+        {
+          "at": "2026-12-14T22:32:20+00:00",
+          "step": "missing_approval",
+          "promotion_refused": true,
+          "role_unchanged": true
+        },
+        {
+          "at": "2026-12-14T22:32:50+00:00",
+          "step": "review",
+          "role_unchanged": true
+        },
+        {
+          "at": "2026-12-14T22:33:59+00:00",
+          "step": "manual_confirmation",
+          "original_writer_off": true,
+          "operator_confirmed": true,
+          "prior_values_retained": 1,
+          "new_value_acknowledged": true,
+          "confirmation_to_new_write_s": 27.33
+        },
+        {
+          "at": "2026-12-14T22:35:08+00:00",
+          "step": "power_return",
+          "stale_containers_running": 0
+        },
+        {
+          "at": "2026-12-14T22:35:19+00:00",
+          "step": "manual_rejoin",
+          "elapsed_s": 10.53
+        },
+        {
+          "at": "2026-12-14T22:35:23+00:00",
+          "step": "post_rejoin",
+          "writer": "b",
+          "role_and_health_checked_both": true,
+          "verified_both": true,
+          "matched_values_per_node": 2
+        },
+        {
+          "at": "2026-12-14T22:35:28+00:00",
+          "step": "post_write",
+          "writer": "b",
+          "role_and_health_checked_both": true,
+          "verified_both": true,
+          "matched_values_per_node": 3
+        }
+      ]
+    }
+  ]
+}

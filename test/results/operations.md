@@ -57,6 +57,15 @@ A real snapshot restored successfully on Docker and rootless Podman.
 A synthetic file with a matching SHA-256 trailer passed the trailer
 check and failed restoration. [Backup drill](../../docs/operations.md#drill-a-copied-backup).
 
+## Loss of the original writer
+
+[Two manual recovery drills](manual-recovery.md) · [Observations](manual-recovery.json)
+
+We killed the original processes and halted A, confirmed that B stayed
+in its existing role, explicitly authorized recovery and rejoined A on
+its original disk. Both copies contained the expected three values.
+The two samples did not exercise concurrent traffic or a destroyed disk.
+
 ## Rolling reboot
 
 [Machine-readable observations and source hashes](rolling-reboot.json)

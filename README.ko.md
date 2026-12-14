@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/fjvbn2003/etcdduet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/fjvbn2003/etcdduet/actions/workflows/ci.yml)
 
-[English](README.md) · [빠른 시작](#빠른-시작) · [모니터링과 복구](docs/operations.ko.md) · [통신 단절 실험](https://github.com/fjvbn2003/duet-lab/blob/main/README.ko.md) · [두 VM 시험 결과](test/results/operations.md)
+[English](README.md) · [빠른 시작](#빠른-시작) · [모니터링과 복구](docs/operations.ko.md) · [통신 단절 실험](https://github.com/fjvbn2003/duet-lab/blob/main/README.ko.md) · [두 VM 시험 결과](test/results/operations.md) · [주 VM 정지와 수동 복구 시험](test/results/manual-recovery.md#한국어)
 
-[데모 열기](https://fjvbn2003.github.io/duet-lab/?engine=etcd&lang=ko) · [12개 도구 비교](https://fjvbn2003.github.io/duet-lab/tools.html?tool=etcdduet&lang=ko) · [기여 안내](CONTRIBUTING.ko.md) · [브랜치 전략](BRANCHING.md#한국어)
+[데모 열기](https://fjvbn2003.github.io/duet-lab/?engine=etcd&lang=ko) · [백업 복원 실험](https://fjvbn2003.github.io/duet-lab/recovery.html?engine=etcd&lang=ko) · [12개 도구 비교](https://fjvbn2003.github.io/duet-lab/tools.html?tool=etcdduet&lang=ko) · [기여 안내](CONTRIBUTING.ko.md) · [브랜치 전략](BRANCHING.md#한국어)
 
 **두 번째 서버에 복구용 etcd 복제본을 유지합니다.** 투표 멤버 한 대가
 쓰기를 받고, 학습자 한 대는 비동기로 따라가며 이전 값의 조회와 스냅샷 생성을
@@ -33,8 +33,8 @@ etcdduet 은 파이썬 파일 하나(표준 라이브러리만 사용)이고, �
 
 > **먼저 읽어 주십시오.**
 >
-> - **정족수가 아닙니다.** 서버 두 대로는 정족수를 만들 수 없습니다. lead 가 있는
->   서버가 죽으면, 사람이 다른 서버에서 `etcdduet promote` 를 실행할 때까지 etcd 는
+> - **투표 멤버는 한 대입니다.** 다른 한 대는 투표권이 없는 학습 멤버입니다.
+>   투표 멤버가 사라지면 운영자가 [수동 복구](docs/recovery.ko.md)를 마칠 때까지 etcd는
 >   쓰기를 받지 않습니다. 저절로 넘어가는 것은 없습니다. 상대에 닿지 못하는 노드는
 >   상대가 죽은 것인지 선이 끊긴 것인지 구별할 수 없기 때문입니다.
 > - **Patroni 의 자동 절체는 이 도구로도 얻을 수 없습니다.** Patroni 는 서버 한 대를
@@ -50,7 +50,7 @@ etcdduet 은 파이썬 파일 하나(표준 라이브러리만 사용)이고, �
 >   watch 는 전부 다시 열어야 하고, 리비전은 1,000,000 만큼 앞으로 뜁니다. 리스는
 >   남고, 남은 시간은 처음부터 다시 셉니다.
 > - **돌아온 옛 lead 는 자기가 아직 lead 라고 믿습니다.** `etcdduet up` 과 systemd
->   유닛은 승격된 노드에 물어볼 수 있는 한 옛 lead 를 띄우지 않습니다. `docker
+>   유닛은 상대의 클러스터를 확인할 수 없는 기존 주 노드를 기본적으로 차단합니다. `docker
 >   start` 를 직접 치면 아무에게도 묻지 않고, 클러스터가 둘이 됩니다.
 >
 > 이 가운데 받아들일 수 없는 것이 있다면 세 번째 장비가 필요합니다.
@@ -68,9 +68,10 @@ Docker 28.0.4 와, 러너의 일반 사용자로 돌린 Podman 4.9.3 으로 돌�
 - **투표 멤버 둘**은 무엇을 정하든 둘 다 있어야 합니다. 어느 한쪽이 멈추면 쓰기가
   전부 멈춥니다. [e02](docs/scenarios.md#e02) 에서 실측했습니다. 투표 멤버 둘은
   하나보다 가용성이 낮습니다.
-- **멤버 하나에, N 분마다 스냅샷을 다른 서버로 복사하는 구성**은 동작하고, 최대 N
-  분을 잃습니다. etcdduet 의 follow 는 그 대신 조금만 뒤처져 있고, 올리는 일은
-  어딘가 적어 둔 복원 절차가 아니라 명령 하나입니다.
+- **주기적으로 다른 서버에 복사한 스냅샷**을 쓰면 마지막 정상 백업 이후의
+  쓰기를 잃을 수 있습니다. 학습 멤버의 지연도 길어질 수 있습니다. [수동 복구](docs/recovery.ko.md)
+  전에 복제 위치와 별도 백업을 대조하세요.
+
 - **독립된 한 멤버짜리 클러스터 둘 사이의 `etcdctl make-mirror`** 는 etcd 가 아니라
   키를 복사합니다. 미러에서는 키의 리비전이 다르고, 리스가 달려 있던 키에 리스가
   없어 영영 만료되지 않으며, 미러 프로세스가 내려가 있는 동안 원본에서 지운 키는
@@ -158,9 +159,9 @@ bin/etcdduet check --prometheus --max-lag-entries 100
 | `guard` | 이 노드의 etcd 를 띄워도 되는가. 상대가 어느 세대의 lead 인지 묻습니다 | 0 된다, 1 안 된다 |
 | `check [--json] [--max-lag-entries N]` | 읽기 전용 복제 상태 점검. `--prometheus` 출력도 지원합니다. | 0 정상, 1 이상 |
 | `status [--json]` | 역할, 세대, 지연, follow 까지 잰 표시 쓰기, 인증서 만료일, 옛 디렉터리 | 0 HEALTHY, 1 DEGRADED |
-| `verify [--keys-only] [--prefix P] [--hash] [--json]` | 두 노드를 같은 리비전에서 비교 | 0 같음, 1 다름 |
+| `verify [--keys-only] [--prefix P] [--hash] [--json]` | [최초 관측한 최신 리비전](docs/operations.ko.md#verify-lag)까지 복제된 뒤 같은 리비전에서 비교 | 0 일치, 1 차이 또는 지연, 2 확인 실패 |
 | `switch` | 계획된 역할 교대. follow 에서 실행하면 그 노드가 lead 가 됩니다. 그다음 옛 lead 에서 `rejoin --yes` | 0 끝남, 1 거절 또는 중간에 멈춤 |
-| `promote [--accept-data-loss]` | lead 가 사라졌을 때 이 follow 로 한 멤버짜리 클러스터를 다시 세웁니다. 옵션이 없으면 설명만 합니다 | 0 승격, 1 바뀐 것 없음 |
+| `promote --plan [--from-db]` | 이전 주 노드를 격리한 후 [승격 계획과 승인 절차](docs/recovery.ko.md)를 검토합니다 | 0 계획 생성, 1 거부 |
 | `rejoin [--yes] [--fresh]` | 이 노드를 새 디렉터리에서 상대의 follow 로 만듭니다. 옛 디렉터리는 남깁니다 | 0 합류, 1 바뀐 것 없음 |
 | `salvage [--dir D] [--json]` | 이 노드의 옛 디렉터리에서, 승격 시점 뒤에 쓰인 것을 나열합니다 | 0 |
 | `backup [--to FILE] [--replace]` | 이 노드의 스냅샷을 뜨고 `etcdutl` 로 검사합니다 | 0 |
@@ -185,15 +186,44 @@ bin/etcdduet check --prometheus --max-lag-entries 100
 |---|---|---|
 | follow 가 멈추거나 회선이 끊김 | lead 는 계속 돕니다. 거절된 쓰기는 없었습니다([e03](docs/scenarios.md#e03), [e05](docs/scenarios.md#e05)). `status` 는 양쪽에서 DEGRADED | 없습니다. 돌아오면 follow 가 스스로 따라잡습니다(12초 절단 뒤 5초 안) |
 | follow 가 오래 떨어져 있었음 | lead 가 빠진 항목 대신 데이터베이스 전체를 보냅니다([e12](docs/scenarios.md#e12)) | 없습니다 |
-| lead 가 죽음 | 어디에서도 쓰기가 안 됩니다. follow 는 자기 사본으로 직렬화 읽기에 계속 답하고, 이미 알고 있는 토큰은 계속 통하며, 새 비밀번호 로그인은 실패합니다([e04](docs/scenarios.md#e04)) | lead 를 살리거나, follow 에서 `promote`(도구가 일한 시간 1.1~1.7초, 명령 전체 약 5초. lead 없이 재시작된 follow 에서는 10초) |
-| lead 가 죽고 follow 의 컨테이너가 재시작됨 | follow 는 lead 의 소식을 듣기 전까지 아무것도 내주지 않습니다 | 그래도 `promote` 는 됩니다. follow 의 데이터베이스 파일로 세웁니다([e06](docs/scenarios.md#e06)) |
+| lead 가 죽음 | 어디에서도 쓰기가 안 됩니다. follow 는 자기 사본으로 직렬화 읽기에 계속 답하고, 이미 알고 있는 토큰은 계속 통하며, 새 비밀번호 로그인은 실패합니다([e04](docs/scenarios.md#e04)) | 원래 주 노드를 복구하거나 격리한 뒤 학습 멤버에서 [승격 절차](docs/recovery.ko.md) 검토 |
+| lead 가 죽고 follow 의 컨테이너가 재시작됨 | follow 는 lead 의 소식을 듣기 전까지 아무것도 내주지 않습니다 | 정지 후 백업하고 [오프라인 복구](docs/recovery.ko.md) 검토. `--from-db`에는 WAL 누락 위험이 있습니다 |
 | 승격 뒤 옛 lead 가 돌아옴 | `up` 과 유닛의 `guard` 가 띄우기를 거절합니다([e07](docs/scenarios.md#e07), [e09](docs/scenarios.md#e09)) | 그 서버에서 `rejoin --yes`(2.7초 또는 9.3초). `salvage` 로 거기에만 있던 것을 봅니다 |
-| 회선이 끊긴 사이 누가 follow 를 승격함 | 클러스터가 둘이 되고 둘 다 쓰기를 받습니다. 회선이 돌아오면 서로를 거절하고("cluster ID mismatch") 아무것도 합쳐지지 않습니다([e08](docs/scenarios.md#e08)) | `verify` 로 차이를 보고, 포기할 쪽에서 `rejoin --yes` |
+| 이전 주 노드의 격리를 풀어 두 클러스터가 실행됨 | 클러스터가 둘이 되고 둘 다 쓰기를 받습니다. 회선이 돌아오면 서로를 거절하고("cluster ID mismatch") 아무것도 합쳐지지 않습니다([e08](docs/scenarios.md#e08)) | 쓰기 중지, 양쪽 백업, 차이와 승인 기록 대조 후 기준이 아닌 쪽에서 `rejoin` 검토 |
 | 두 서버 모두 전원이 나감 | follow 가 뜨고, follow 의 etcd 가 돌기 시작하면 lead 가 뜹니다([e09](docs/scenarios.md#e09)) | 둘 다 띄우거나, lead 에서 `up --wait-peer 초` |
-| 재시작해 보니 lead 의 자료 볼륨이 비어 있음 | etcd 는 새 빈 클러스터로 뜨지 않고 시작을 거절합니다([e09](docs/scenarios.md#e09)) | follow 에서 `promote`, 비워진 노드에서 `rejoin` |
+| 재시작해 보니 lead 의 자료 볼륨이 비어 있음 | etcd 는 새 빈 클러스터로 뜨지 않고 시작을 거절합니다([e09](docs/scenarios.md#e09)) | 상대 격리 후 [수동 복구](docs/recovery.ko.md)와 `rejoin` 검토 |
 | lead 서버의 계획된 작업 | follow 에서 `switch`: 0.4초(follow 가 막 다시 붙은 직후에는 최대 7.4초), 응답받은 쓰기는 하나도 잃지 않았고, 클라이언트가 본 멈춤은 약 0.1초([e10](docs/scenarios.md#e10)) | follow 에서 `switch`, 옛 lead 에서 `rejoin --yes`, 클라이언트를 새 lead 로 돌립니다 |
 
 ## `promote` 의 대가
+
+### 운영자 승인 후 승격
+
+장애 중에는 복제 연결이 끊겨도 학습 멤버를 자동 승격하지 않습니다.
+애플리케이션 쓰기를 멈추고 이전 주 노드가 다시 쓰기를 받을 수 없도록
+전원이나 독립된 관리 경로로 격리하세요. 운영 기록에 노드 ID와 증거를 남기세요.
+작업 기록 번호는 운영자의 확인을 기록할 뿐 실제 격리를 수행하거나 검증하지 않습니다.
+
+학습 멤버에서 아래 두 명령을 **따로** 실행하세요. 첫 명령이 보여 주는
+클러스터, 멤버, 세대와 리비전을 대조하고, 마지막 백업과 성공 응답 기록을 확인하세요.
+손실 가능성을 수용할 수 없다면 중단하세요.
+
+```sh
+bin/etcdduet promote --plan
+```
+
+같은 호스트와 사용자, 같은 옵션으로 5분 안에 한 번만 확인할 수 있습니다.
+실제 확인 코드와 공개해도 되는 작업 기록 번호를 입력하세요.
+
+```sh
+read -r CODE
+read -r RECORD
+bin/etcdduet promote --confirm "$CODE" --peer-fenced "$RECORD" --accept-data-loss
+```
+
+[복구 절차 및 업그레이드 주의 사항](docs/recovery.ko.md)을 읽고 기존 노드를
+재가입시키세요. 양쪽 상태와 데이터, 성공 응답 기록을 대조한 뒤 쓰기를 재개하세요.
+
+### 새 클러스터에 남는 정보
 
 | | `promote` 뒤 |
 |---|---|
@@ -259,8 +289,9 @@ Rocky Linux 9.8 x86_64 KubeVirt VM 두 대에서 투표 멤버와 학습자를 �
 ## 알려진 한계
 
 - 역할은 저절로 바뀌지 않습니다. 설계가 그렇습니다.
-- `promote` 와 `rejoin` 은 런타임으로 컨테이너를 직접 다시 띄웁니다. Quadlet 유닛
-  아래에서는 유닛을 먼저 멈추십시오.
+- Quadlet 학습 노드는 실행한 상태로 [`promote --plan --quadlet`](docs/recovery.ko.md#podman-사용자-서비스)을
+  사용해 온라인 스냅샷을 받으세요. 기존 주 노드의 유닛은 `rejoin` 전에
+  중지하세요. 두 복구 명령은 독립 컨테이너를 시작합니다.
 - `switch` 는 옛 lead 를 되돌려 놓지 않습니다. 그 일은 다른 서버에서 치는 두 번째
   명령 `rejoin --yes` 이고, 그때까지 새 lead 에는 사본이 없습니다.
 - 옛 자료 디렉터리는 도구가 지우지 않습니다. `promote` 나 `rejoin` 한 번마다 볼륨이

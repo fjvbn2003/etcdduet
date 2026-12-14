@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/fjvbn2003/etcdduet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/fjvbn2003/etcdduet/actions/workflows/ci.yml)
 
-[한국어](README.ko.md) · [Quick start](#quick-start) · [Monitoring and recovery](docs/operations.md) · [Network partition lab](https://github.com/fjvbn2003/duet-lab) · [Two-VM trial](test/results/operations.md)
+[한국어](README.ko.md) · [Quick start](#quick-start) · [Monitoring and recovery](docs/operations.md) · [Network partition lab](https://github.com/fjvbn2003/duet-lab) · [Two-VM trial](test/results/operations.md) · [Two manual recovery drills](test/results/manual-recovery.md)
 
-[Replay the outage](https://fjvbn2003.github.io/duet-lab/?engine=etcd) · [Compare 12 tools](https://fjvbn2003.github.io/duet-lab/tools.html?tool=etcdduet) · [Contribute](CONTRIBUTING.md) · [Branches](BRANCHING.md)
+[Replay the outage](https://fjvbn2003.github.io/duet-lab/?engine=etcd) · [Restore drill](https://fjvbn2003.github.io/duet-lab/recovery.html?engine=etcd) · [Compare 12 tools](https://fjvbn2003.github.io/duet-lab/tools.html?tool=etcdduet) · [Contribute](CONTRIBUTING.md) · [Branches](BRANCHING.md)
 
 **Keep a recoverable etcd copy on a second server.** One voter accepts
 writes. A learner follows asynchronously and can serve stale reads and
@@ -33,9 +33,9 @@ It is one Python file (standard library only) that
 
 > **Read this first.**
 >
-> - **This is not a quorum.** Two servers cannot form one. When the lead's
->   server dies, etcd accepts no write until a person runs `etcdduet promote`
->   on the other server. Nothing fails over by itself, because a node that
+> - **Only one server votes.** The learner cannot elect a new leader.
+>   If the voter is lost, etcd accepts no writes until an operator
+>   completes [manual recovery](docs/recovery.md). Nothing fails over by itself, because a node that
 >   cannot reach its peer cannot tell a dead server from a cut cable.
 > - **It does not give Patroni automatic failover.** Patroni needs its etcd
 >   to survive the loss of one server; here the etcd is gone exactly when the
@@ -52,8 +52,8 @@ It is one Python file (standard library only) that
 >   watch must be reopened, the revision jumps forward by 1,000,000. Leases
 >   survive with their time to live started again.
 > - **An old lead that comes back believes it still leads.** `etcdduet up`
->   and the systemd unit refuse to start it while the promoted node can be
->   asked. A bare `docker start` asks nobody and gives you two clusters.
+>   and the systemd unit block it by default unless they can confirm
+>   the peer's cluster. A bare `docker start` asks nobody and gives you two clusters.
 >
 > If any of this is not acceptable, you need a third machine.
 
@@ -70,10 +70,10 @@ Released under the [MIT No Attribution](LICENSE) license.
 - **Two voting members** need both to agree on anything. Either one stopping
   stops every write: [e02](docs/scenarios.md#e02) measured it. Two voters are
   less available than one.
-- **One member and a snapshot copied to the other server every N minutes**
-  works, and loses up to N minutes. etcdduet's follow is a moment behind
-  instead, and bringing it up is one command instead of a restore procedure
-  written down somewhere.
+- **Periodic snapshots on another server** expose writes since the last
+  good backup to loss. Learner lag can also grow. Check the actual revision
+  and independent backup before [manual recovery](docs/recovery.md).
+
 - **`etcdctl make-mirror`** between two independent one-member clusters
   copies keys, not etcd: on the mirror a key has other revisions, a key that
   had a lease has none and never expires, and a key deleted on the source
@@ -162,9 +162,9 @@ To try a partition on a disposable pair, run
 | `guard` | May this node's etcd start? Asks the peer which generation it leads | 0 yes, 1 no |
 | `check [--json] [--max-lag-entries N]` | Read-only replication checks. Also accepts `--prometheus`. | 0 healthy, 1 degraded |
 | `status [--json]` | Roles, generation, lag, a marker write timed to the follow, certificate expiry, old directories | 0 HEALTHY, 1 DEGRADED |
-| `verify [--keys-only] [--prefix P] [--hash] [--json]` | Compare both nodes at one revision | 0 identical, 1 different |
+| `verify [--keys-only] [--prefix P] [--hash] [--json]` | [Wait for the initial high-water mark](docs/operations.md#verification-during-replication-lag) and compare at a fixed revision | 0 identical, 1 different or behind, 2 check failed |
 | `switch` | Planned exchange of roles. Run on the follow: it becomes the lead; then `rejoin --yes` on the old lead | 0 done, 1 refused or stopped half way |
-| `promote [--accept-data-loss]` | The lead is gone: rebuild a one-member cluster from this follow. Without the option it only explains | 0 promoted, 1 nothing changed |
+| `promote --plan [--from-db]` | Review [the candidate and confirmation procedure](docs/recovery.md) after fencing the voter | 0 plan created, 1 refused |
 | `rejoin [--yes] [--fresh]` | Make this node the follow of the peer on a new directory; the old one is kept | 0 joined, 1 nothing changed |
 | `salvage [--dir D] [--json]` | List what an old directory of this node holds that was written after the promote | 0 |
 | `backup [--to FILE] [--replace]` | A snapshot of this node, checked with `etcdutl` | 0 |
@@ -190,15 +190,46 @@ Measured on the test rig; the numbers are from
 |---|---|---|
 | The follow stops, or the link is cut | The lead goes on; no write was refused ([e03](docs/scenarios.md#e03), [e05](docs/scenarios.md#e05)). `status` says DEGRADED on both sides | Nothing. When it is back the follow catches up by itself (within 5 s after a 12 s cut) |
 | The follow was away for long | The lead sends its whole database instead of the missed entries ([e12](docs/scenarios.md#e12)) | Nothing |
-| The lead dies | No writes anywhere. The follow keeps answering serializable reads from its copy; tokens it already knows keep working; new password logins fail ([e04](docs/scenarios.md#e04)) | Bring the lead back, or `promote` on the follow (1.1 to 1.7 s of work, about 5 s for the command; 10 s when the follow had been restarted without its lead) |
-| The lead dies and the follow's container restarts | The follow serves nothing at all until it hears from a lead | `promote` still works, from the follow's database file ([e06](docs/scenarios.md#e06)) |
+| The lead dies | No writes anywhere. The follow keeps answering serializable reads from its copy; tokens it already knows keep working; new password logins fail ([e04](docs/scenarios.md#e04)) | Recover the voter, or fence it and review [manual promotion](docs/recovery.md) on the learner |
+| The lead dies and the follow's container restarts | The follow serves nothing at all until it hears from a lead | Stop it, back up the volume and review [offline recovery](docs/recovery.md). `--from-db` can miss WAL entries |
 | The old lead returns after a promote | `up` and the unit's `guard` refuse to start it ([e07](docs/scenarios.md#e07), [e09](docs/scenarios.md#e09)) | `rejoin --yes` there (2.7 s or 9.3 s); `salvage` lists what only it had |
-| The link is cut and someone promotes the follow | Two clusters, both accept writes. When the link returns they refuse each other ("cluster ID mismatch") and nothing merges ([e08](docs/scenarios.md#e08)) | `verify` lists the differences; `rejoin --yes` on the side you give up |
+| The old lead runs again after isolation is broken | Two clusters, both accept writes. When the link returns they refuse each other ("cluster ID mismatch") and nothing merges ([e08](docs/scenarios.md#e08)) | Pause writes, back up both copies, reconcile acknowledgements and review `rejoin` on the losing side |
 | Both servers lose power | The follow starts; the lead starts once the follow's etcd is running ([e09](docs/scenarios.md#e09)) | Start both, or `up --wait-peer SECONDS` on the lead |
-| The lead's data volume is empty after a restart | etcd refuses to start rather than come up as a new, empty cluster ([e09](docs/scenarios.md#e09)) | `promote` on the follow, then `rejoin` on the emptied node |
+| The lead's data volume is empty after a restart | etcd refuses to start rather than come up as a new, empty cluster ([e09](docs/scenarios.md#e09)) | Fence the voter and review [manual recovery](docs/recovery.md) and `rejoin` |
 | Planned work on the lead's server | `switch` on the follow: 0.4 s (up to 7.4 s when the follow had only just reconnected), no acknowledged write lost, a client saw a pause of about 0.1 s ([e10](docs/scenarios.md#e10)) | `switch` on the follow, `rejoin --yes` on the old lead, point clients at the new lead |
 
 ## What `promote` costs
+
+### Operator-confirmed promotion
+
+A disconnected learner stays in that role. Pause application writes. Use
+independent power or management controls to prevent the old writer from
+serving clients or restarting. Record its identity and the evidence. The
+record ID documents your decision. This tool cannot enforce an external fence.
+
+Run the following on the learner. **Stop after the first command.** Review
+the candidate (cluster, member, generation and revision), backups and client acknowledgements.
+If the loss is unacceptable, leave writes paused.
+
+```sh
+bin/etcdduet promote --plan
+```
+
+Confirm once within five minutes on the same host, as the same user and
+with the same options. Enter the displayed code and a non-secret incident
+or change reference on separate lines.
+
+```sh
+read -r CODE
+read -r RECORD
+bin/etcdduet promote --confirm "$CODE" --peer-fenced "$RECORD" --accept-data-loss
+```
+
+Follow the [recovery and upgrade procedure](docs/recovery.md) to rejoin
+the old node. Compare both copies and reconcile client acknowledgements
+before routing writes.
+
+### What carries over to the restored cluster
 
 | | After `promote` |
 |---|---|
@@ -269,8 +300,10 @@ The full list, with what would be needed to measure each item, is in
 ## Known limitations
 
 - Roles never change by themselves. That is the design.
-- `promote` and `rejoin` restart containers with the runtime directly.
-  Under the Quadlet unit, stop the unit first.
+- Keep the managed learner running for a live snapshot and use
+  [`promote --plan --quadlet`](docs/recovery.md#podman-user-services).
+  Stop the old lead's unit before `rejoin`. Both recovery commands start
+  standalone containers.
 - `switch` does not bring the old lead back. That is a second command,
   `rejoin --yes`, on the other server; until then the new lead has no copy.
 - Old data directories are never deleted by the tool; the volume grows by

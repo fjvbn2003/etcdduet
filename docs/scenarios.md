@@ -1,5 +1,9 @@
 # Measured scenarios
 
+> **Historical test output.** Command lines and boot settings in these logs
+> refer to the versions listed below. Use the current [recovery guide](recovery.md)
+> for fencing, confirmation, restarts and rejoining.
+
 Everything etcdduet's documentation claims about behaviour comes from the
 scenarios on this page. Each one is a function in
 [`test/scenarios.sh`](../test/scenarios.sh); the complete output of the runs

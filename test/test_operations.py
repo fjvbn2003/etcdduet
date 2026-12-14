@@ -294,7 +294,7 @@ class Preview(unittest.TestCase):
                             image="fixture", when_peer_unreachable="refuse")
             state.write_text(json.dumps(original))
             args = [sys.executable, str(CLI), "up", "--name", "test", "--runtime", "podman", "--dry-run",
-                    "--conf", tmp, "--when-peer-unreachable", "start"]
+                    "--conf", tmp, "--when-peer-unreachable", "start", "--peer-fenced", "INC-7"]
             p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(json.loads(state.read_text()), original)

@@ -1,0 +1,96 @@
+{
+  "tool": "etcdduet",
+  "guests": 2,
+  "runtime": "rootless Podman 5.8.2",
+  "os": "Rocky Linux 9.8",
+  "transport": "WireGuard",
+  "start": "2026-12-14T22:29:18+00:00",
+  "source_sha256": "aa6cd9aeb11a0aa275ea403407642a8d4e69882a23786431b9a6e2f840230c8c",
+  "before": {
+    "side": "a",
+    "exit": 0,
+    "identical": true,
+    "revision": 3
+  },
+  "isolated": {
+    "tcp_blocked": [
+      2380
+    ],
+    "client_ports_still_accessible": true,
+    "values": [
+      "v2",
+      "v1"
+    ],
+    "lag_exceeded": true,
+    "verifications": [
+      {
+        "side": "a",
+        "exit": 1,
+        "hash": false,
+        "identical": false,
+        "same_cluster": true,
+        "reason": "lag",
+        "target_revision": 4,
+        "local_revision": 4,
+        "peer_revision": 3,
+        "revision": null,
+        "seconds": 0.21
+      },
+      {
+        "side": "b",
+        "exit": 1,
+        "hash": false,
+        "identical": false,
+        "same_cluster": true,
+        "reason": "lag",
+        "target_revision": 4,
+        "local_revision": 3,
+        "peer_revision": 4,
+        "revision": null,
+        "seconds": 1.11
+      },
+      {
+        "side": "a",
+        "exit": 1,
+        "hash": true,
+        "identical": false,
+        "same_cluster": true,
+        "reason": "lag",
+        "target_revision": 4,
+        "local_revision": 4,
+        "peer_revision": 3,
+        "revision": null,
+        "seconds": 0.26
+      },
+      {
+        "side": "b",
+        "exit": 1,
+        "hash": true,
+        "identical": false,
+        "same_cluster": true,
+        "reason": "lag",
+        "target_revision": 4,
+        "local_revision": 3,
+        "peer_revision": 4,
+        "revision": null,
+        "seconds": 1.12
+      }
+    ]
+  },
+  "after": [
+    {
+      "side": "a",
+      "exit": 0,
+      "identical": true,
+      "revision": 4
+    },
+    {
+      "side": "b",
+      "exit": 0,
+      "identical": true,
+      "revision": 4
+    }
+  ],
+  "online_and_snapshot_after_reconnect": true,
+  "finished": "2026-12-14T22:29:36+00:00"
+}

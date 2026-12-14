@@ -1,5 +1,7 @@
 # Operating etcdduet
 
+[Operator approval and recovery](recovery.md)
+
 [Rolling reboot on two guests](../test/results/operations.md#rolling-reboot) · [Observations](../test/results/rolling-reboot.json)
 
 [한국어](operations.ko.md) · [Quick start](../README.md#quick-start) · [Security](../SECURITY.md)
@@ -47,7 +49,7 @@ The CLI locks local lifecycle operations by OS account and container name. Indep
 
 1. Check both hosts, certificate expiry, storage alarms and membership. A learner can answer serializable reads with old values. Treat a voter outage as a write outage.
 2. If both machines work, use `switch` on the follow for planned maintenance and rejoin the former voter. If a switch was interrupted, inspect membership before another command. Never promote a learner based only on a failed probe.
-3. If the voter is lost, isolate it first. Inspect `promote` without acceptance on the learner. A manual promotion creates a new cluster and can lose acknowledged writes. Clients must authenticate again and rebuild watches from fresh state.
+3. If the voter is lost, isolate it first. Review `promote --plan` on the learner and follow the [operator procedure](recovery.md). A manual promotion creates a new cluster and can lose acknowledged writes. Clients must authenticate again and rebuild watches from fresh state.
 4. Preserve old directories. Review `rejoin` and inspect what remains with `salvage`. Compare both copies at one revision after they reconnect.
 
 ### Drill a copied backup
@@ -89,3 +91,44 @@ leadership. If confirmation fails, stop changing the pair. Preserve both
 data directories, inspect both endpoints and confirm which node should lead.
 Only an operator should resume a half-finished switch. A lone survivor of
 two voters cannot make quorum. See [the transfer checks](design.md#identity-checks-during-an-operator-switch).
+
+## Verification during replication lag
+
+```sh
+bin/etcdduet verify --wait 60 --json
+```
+
+The initial target is the newest revision reported by either member of
+the same cluster. If the first readings are 7 and 25, matching contents
+at 7 are insufficient. The command waits for both members to reach at
+least 25, then compares at a fixed shared revision. Later writes can
+continue without moving the initial target. Stop application writes
+before a final recovery comparison.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Both members agreed at `revision`, at or beyond `target_revision`. |
+| 1 | Lag, content differences, different clusters or an inconclusive hash. In a lag report `reason` is `lag` and `revision` is null. No comparison ran. |
+| 2 | A request failed, the input was invalid or an identity or response could not be validated. There may be no JSON report. |
+
+`--wait` defaults to five seconds. Zero requests a single observation.
+This is a retry budget. Individual reads, hashing and copying can take
+longer. Apply an overall deadline in the caller. `--keys-only` skips values
+and `--prefix` restricts the range. Neither can be used with `--hash`.
+Use `check` separately to assess the current role and replication lag.
+A successful comparison does not cover later acknowledgements.
+
+## Snapshot storage for hash comparisons
+
+`verify --hash` reads the entire learner database, even for a small
+keyspace. Reserve space for a complete snapshot and filesystem overhead on
+the filesystem holding the local `--conf` directory. Keep it private and
+encrypted. The runtime must be able to mount that directory. A new
+`.verify-*` directory holds the snapshot for each comparison. It can contain
+all values and authentication records. Exclude it from log uploads.
+
+A normal exit, including a failed comparison, removes the directory. After
+a host crash, inspect residual directories and any active helper containers.
+Remove only the abandoned directory after confirming its owner and that no
+comparison is using it. A comparison creates no retained backup. For a
+durable copy use [the backup drill](#drill-a-copied-backup).

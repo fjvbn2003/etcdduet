@@ -58,4 +58,26 @@ done
 q a put quadlet-test after-restart >/dev/null && same_index || fail "write on voter"
 [ "$(q b get --consistency=s --print-value-only quadlet-test)" = after-restart ] || fail "read on learner"
 Ea check --json && Ea verify --wait 60 || fail "verification"
+# A stopped unit has removed its container. A plan on the surviving
+# learner must still require confirmation and retain the live snapshot.
+echo "Handing off the stopped lead and managed learner for manual recovery"
+systemctl --user stop "$RIG-a.service" || fail "stop old lead"
+podman container exists "$RIG-a"; [ "$?" = 1 ] || fail "old lead container not absent"
+systemctl --user is-active --quiet "$RIG-b.service" || fail "learner unit stopped"
+if Eb promote --plan >"$WORK/unmanaged.out" 2>&1; then fail "accepted unmanaged recovery"; fi
+grep -q -- '--quadlet' "$WORK/unmanaged.out" || fail "missing handoff instructions"
+plan=$(Eb promote --plan --quadlet) || fail "review candidate"
+code=$(printf '%s\n' "$plan" | sed -n 's/^Confirmation code: //p')
+[ -n "$code" ] && grep -q 'Recovery source: live learner' <<< "$plan" || fail "live snapshot plan"
+podman container exists "$RIG-a"; [ "$?" = 1 ] || fail "old lead returned"
+Eb promote --quadlet --confirm "$code" --peer-fenced "test-$RIG" --accept-data-loss || fail "recover managed learner"
+[ "$(q b get --print-value-only quadlet-test)" = after-restart ] || fail "lost earlier value"
+q b put operator-write from-b >/dev/null || fail "write after recovery"
+Ea rejoin --yes || fail "return previous lead"
+[ "$(q a get --consistency=s --print-value-only operator-write)" = from-b ] || fail "read on new learner"
+Ea check --json && Eb verify --hash --wait 60 || fail "verify recovered pair"
+for node in "$RIG-a" "$RIG-b"; do
+  [ "$(systemctl --user show -p NRestarts --value "$node.service")" = 0 ] || fail "unexpected unit restart"
+  [ "$(systemctl --user show -p ActiveState --value "$node.service")" = inactive ] || fail "active old unit"
+done
 echo "Quadlet integration passed"
