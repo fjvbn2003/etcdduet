@@ -17,26 +17,49 @@ LINK_SUBNET=${ETCDDUET_TEST_SUBNET:-10.112.7.0/24}
 IP_A=${ETCDDUET_TEST_IP_A:-10.112.7.11}
 IP_B=${ETCDDUET_TEST_IP_B:-10.112.7.12}
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-WORK=${ETCDDUET_TEST_DIR:-$ROOT/.work}
-E="python3 $ROOT/bin/etcdduet"
-P="python3 $ROOT/test/probe.py"
-UP_EXTRA=${ETCDDUET_UP_EXTRA:-}
-export ETCDDUET_RUNTIME ETCDDUET_IMAGE=$IMG ETCDDUET_TEST_DIR=$WORK ETCDDUET_TEST_PORT_A=$PA ETCDDUET_TEST_PORT_B=$PB
+# A fresh name and a private child directory are allocated even if KEEP=1.
+WORK=$(python3 "$ROOT/test/sandbox.py" new "$CT" "$$") || exit 2
+RIG=${WORK##*/}
+readonly RIG WORK
+echo "Test run $RIG" >&2
+finish_sandbox() {
+  if [ "${KEEP:-0}" = 1 ]; then
+    echo "Retained $RIG. After this shell exits, run make clean RUN=$RIG" >&2
+  else
+    python3 "$ROOT/test/sandbox.py" finish "$WORK" "$$"
+  fi
+}
+sandbox_exit() {
+  local result=$?
+  finish_sandbox || result=1
+  exit "$result"
+}
+trap sandbox_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-# Only what this rig created is ever removed: containers ed-a, ed-b and the helpers named below,
-# their two volumes and the three ed- networks.
+# Prove that load restores a missing tag without removing any of the
+# developer's tags or requiring an empty image cache.
+sandbox_image() {
+  local tag="localhost/$RIG:offline"
+  "$CT" tag "$IMG" "$tag" >/dev/null || return 1
+  echo "$tag"
+}
+E="python3 $ROOT/bin/etcdduet"
+P="env ETCDDUET_TEST_DIR=$WORK python3 $ROOT/test/probe.py"
+UP_EXTRA=${ETCDDUET_UP_EXTRA:-}
+export ETCDDUET_RUNTIME ETCDDUET_IMAGE=$IMG ETCDDUET_TEST_PORT_A=$PA ETCDDUET_TEST_PORT_B=$PB
+
+# Scope scenario resets to this run's containers, volumes and three networks.
 rig_down() {
   local c
-  for c in ed-a ed-b ed-a-init ed-b-init ed-a-salvage ed-b-salvage ed-m ed-m-init; do $CT rm -f $c >/dev/null 2>&1; done
-  $CT volume rm -f ed-a-data ed-b-data ed-m-data >/dev/null 2>&1
-  for c in ed-link ed-lan-a ed-lan-b; do $CT network rm $c >/dev/null 2>&1; done
+  for c in ${RIG}-a ${RIG}-b ${RIG}-a-init ${RIG}-b-init ${RIG}-a-salvage ${RIG}-b-salvage ${RIG}-m ${RIG}-m-init; do $CT rm -f $c >/dev/null 2>&1; done
+  $CT volume rm ${RIG}-a-data ${RIG}-b-data ${RIG}-m-data >/dev/null 2>&1
+  for c in ${RIG}-link ${RIG}-lan-a ${RIG}-lan-b; do $CT network rm $c >/dev/null 2>&1; done
   rm -rf "$WORK/conf-a" "$WORK/conf-b" "$WORK/conf-m" "$WORK/data-a" "$WORK/data-b" 2>/dev/null
   return 0
 }
 rig_clean() { rig_down; rm -f "$WORK/secret"; }
-# For `make clean`: also the scratch files of the scenarios (acknowledgement records, saved tokens of clusters that
-# no longer exist, backups). Files only, and the directory only if that left it empty.
-work_clean() { rig_clean; rm -f "${WORK:?}"/* 2>/dev/null; rmdir "$WORK" 2>/dev/null; return 0; }
 
 # The peer port is published on 127.0.0.1 too (client port + 1) and given to the node as --peer-probe:
 # `guard` asks the peer's peer port from the host, and the host cannot reach the link network's addresses
@@ -45,26 +68,26 @@ node_opts() { # the options that describe node a|b on the rig
   local n=$1 port ip pip link lan pport data
   if [ "$n" = a ]; then port=$PA ip=$IP_A pip=$IP_B pport=$PB; else port=$PB ip=$IP_B pip=$IP_A pport=$PA; fi
   # RIG_DATA=host: a directory of the host instead of a named volume
-  if [ "${RIG_DATA:-}" = host ]; then data=$WORK/data-$n; else data=ed-$n-data; fi
+  if [ "${RIG_DATA:-}" = host ]; then data=$WORK/data-$n; else data=${RIG}-$n-data; fi
   # podman and docker spell "this network, this address" differently
-  if [ "$CT" = docker ]; then link="name=ed-link,ip=$ip"; else link="ed-link:ip=$ip"; fi
+  if [ "$CT" = docker ]; then link="name=${RIG}-link,ip=$ip"; else link="${RIG}-link:ip=$ip"; fi
   # With Docker the node's own network is given the higher gateway priority, so that the published ports do not
   # hang on the link network. That alone was not enough (docs/scenarios.md, "A note on the rig"): the link
   # network is also created --internal in rig_nets.
-  if [ "$CT" = docker ]; then lan="name=ed-lan-$n,gw-priority=1"; else lan="ed-lan-$n"; fi
+  if [ "$CT" = docker ]; then lan="name=${RIG}-lan-$n,gw-priority=1"; else lan="${RIG}-lan-$n"; fi
   echo "--advertise $ip --peer $pip --secret-file $WORK/secret --data $data --network $lan --network $link --publish 127.0.0.1:$port:2379 --publish 127.0.0.1:$((port + 1)):2380 --peer-probe 127.0.0.1:$((pport + 1)) $UP_EXTRA"
 }
 # node_up a|b lead|follow [more options]: the real `etcdduet up`
-node_up() { local n=$1 r=$2 o; shift 2; read -ra o <<< "$(node_opts "$n")"; $E up --name "ed-$n" --conf "$WORK/conf-$n" --role "$r" "${o[@]}" "$@"; }
-Ea() { local c=$1; shift; $E "$c" --name ed-a --conf "$WORK/conf-a" "$@"; }
-Eb() { local c=$1; shift; $E "$c" --name ed-b --conf "$WORK/conf-b" "$@"; }
+node_up() { local n=$1 r=$2 o; shift 2; read -ra o <<< "$(node_opts "$n")"; $E up --name "${RIG}-$n" --conf "$WORK/conf-$n" --role "$r" "${o[@]}" "$@"; }
+Ea() { local c=$1; shift; $E "$c" --name ${RIG}-a --conf "$WORK/conf-a" "$@"; }
+Eb() { local c=$1; shift; $E "$c" --name ${RIG}-b --conf "$WORK/conf-b" "$@"; }
 
 # q NODE ARGS...: etcdctl inside the node's container, as root (the container carries the certificate settings)
-q() { local n=$1; shift; $CT exec -i "ed-$n" etcdctl "$@" 2>&1; }
+q() { local n=$1; shift; $CT exec -i "${RIG}-$n" etcdctl "$@" 2>&1; }
 # qs: the same, but only the line that matters (etcdctl logs its retries as JSON on stderr)
 qs() { q "$@" | grep -v '^{"level"' | tail -1; }
 # sf NODE FIELD: one field of `endpoint status`, e.g. header.revision, raftIndex, isLearner, leader
-sf() { $CT exec "ed-$1" etcdctl endpoint status -w json 2>/dev/null | python3 -c 'import json, sys
+sf() { $CT exec "${RIG}-$1" etcdctl endpoint status -w json 2>/dev/null | python3 -c 'import json, sys
 try:
     v = json.load(sys.stdin)[0]["Status"]
 except Exception:
@@ -80,7 +103,7 @@ role() { # lead, follow, voter, or nothing when etcd does not answer
   if [ "$l" = "$m" ]; then echo lead; else echo voter; fi
 }
 rev() { sf "$1" header.revision; }
-state() { $CT inspect -f '{{.State.Status}}' "ed-$1" 2>/dev/null; }
+state() { $CT inspect -f '{{.State.Status}}' "${RIG}-$1" 2>/dev/null; }
 
 ms() { python3 -c 'import time; print(int(time.time() * 1000))'; }
 # jf FIELD[.FIELD]: read one value from JSON on stdin
@@ -116,9 +139,9 @@ rig_nets() {
   # Podman routes between its networks unless they are created isolated (seen with Podman 4.9.3; Docker does
   # not): a node taken off the link would still reach the other through its own network's gateway.
   local iso=""; [ "$CT" = docker ] || iso="--opt isolate=true"
-  $CT network create --internal $iso --subnet "$LINK_SUBNET" ed-link >/dev/null || return 1
-  $CT network create $iso ed-lan-a >/dev/null || return 1
-  $CT network create $iso ed-lan-b >/dev/null || return 1
+  $CT network create --internal $iso --subnet "$LINK_SUBNET" ${RIG}-link >/dev/null || return 1
+  $CT network create $iso ${RIG}-lan-a >/dev/null || return 1
+  $CT network create $iso ${RIG}-lan-b >/dev/null || return 1
 }
 
 # rig_up: fresh networks, fresh volumes, A lead and B follow. Prints nothing; the times of the two
@@ -150,7 +173,7 @@ ports_ok() {
     [ "$(state "$n")" = running ] || continue
     out=$($P ping "$n") && continue
     sleep 1; out=$($P ping "$n") && continue
-    echo "  rig   the published port of ed-$n does not answer from the host after the network change ($out); inside the container etcd answers: $(q "$n" --command-timeout=2s endpoint status 2>&1 | grep -v '^{"level"' | tail -1 | cut -c1-60)"
+    echo "  rig   the published port of ${RIG}-$n does not answer from the host after the network change ($out); inside the container etcd answers: $(q "$n" --command-timeout=2s endpoint status 2>&1 | grep -v '^{"level"' | tail -1 | cut -c1-60)"
     RIG_FAULT=1; return 1
   done
 }
@@ -162,17 +185,40 @@ ports_ok() {
 # It does not last when the follow's container is created again during the cut, as `promote` does: the new
 # container is on every network of its node. Docker always takes both off.
 linkcut() {
-  if [ "${1:-}" != follow ] || [ "$CT" = docker ]; then $CT network disconnect ed-link ed-a 2>/dev/null; fi
-  $CT network disconnect ed-link ed-b 2>/dev/null; sleep 0.2; ports_ok
+  if [ "${1:-}" != follow ] || [ "$CT" = docker ]; then $CT network disconnect ${RIG}-link ${RIG}-a 2>/dev/null; fi
+  $CT network disconnect ${RIG}-link ${RIG}-b 2>/dev/null; sleep 0.2; ports_ok
 }
-# linkheal: both back on the link (connecting a container that is already on it fails, and that is fine)
-linkheal() { $CT network connect --ip "$IP_B" ed-link ed-b 2>/dev/null; $CT network connect --ip "$IP_A" ed-link ed-a 2>/dev/null; return 0; }
+# A promoted member can already be attached. Confirm the exact address on
+# the link before treating either a duplicate or a successful connect as healed.
+on_link() {
+  "$CT" container inspect -f '{{json .NetworkSettings.Networks}}' "${RIG}-$1" 2>/dev/null |
+    python3 -c 'import json, sys
+try:
+    link = json.load(sys.stdin)[sys.argv[1]]
+    sys.exit(0 if link["IPAddress"] == sys.argv[2] else 1)
+except (KeyError, TypeError, ValueError):
+    sys.exit(1)' "${RIG}-link" "$2"
+}
+
+linkheal() {
+  local n ip rc=0
+  for n in b a; do
+    if [ "$n" = a ]; then ip=$IP_A; else ip=$IP_B; fi
+    on_link "$n" "$ip" && continue
+    "$CT" network connect --ip "$ip" "${RIG}-link" "${RIG}-$n" >/dev/null 2>&1
+    if ! on_link "$n" "$ip"; then
+      bad "the runtime did not restore the link address on node $n"
+      rc=1
+    fi
+  done
+  return "$rc"
+}
 # abandon: what a scenario does when linkcut reports a rig fault: stop its background clients, put the link back
 abandon() { local j; j=$(jobs -p); [ -z "$j" ] || kill $j 2>/dev/null; wait 2>/dev/null; linkheal; return 1; }
 
 # others: the containers on this host that do not belong to this rig. Timings are affected by them.
 # how many containers that are not this rig's run on the host (their names are nobody's business in a saved log)
-others() { $CT ps --format '{{.Names}}' | grep -v -c '^ed-'; }
+others() { $CT ps --format '{{.Names}}' | grep -v -c "^${RIG}-"; }
 
 PASS=0; FAIL=0
 ok() { PASS=$((PASS+1)); echo "  ok    $*"; }

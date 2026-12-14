@@ -4,7 +4,7 @@
 #   make test               all scenarios (two etcd containers on this machine)
 #   make test T="e01 e06"   only these scenarios
 #   make explore            the e00 exploration that settled how `promote` works
-#   make clean              remove what an interrupted test run left behind
+#   make clean              list retained runs, then use make clean RUN=<run-id>
 #
 # The runtime is Podman, or Docker where there is no Podman; ETCDDUET_RUNTIME=docker forces Docker.
 
@@ -26,6 +26,7 @@ lint:
 
 unit:
 	python3 test/test_operations.py
+	python3 test/test_sandbox.py
 
 test: unit
 	test/scenarios.sh $(T)
@@ -33,6 +34,5 @@ test: unit
 explore:
 	test/explore/e00.sh
 
-# Only the rig's own containers (ed-a, ed-b), volumes, networks and work directory (.work).
 clean:
-	@. test/lib.sh && work_clean && echo "removed the test containers, volumes, networks and the files in the work directory"
+	python3 test/sandbox.py clean

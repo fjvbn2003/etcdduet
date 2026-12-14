@@ -15,34 +15,33 @@ systemctl --user is-active --quiet default.target || fail "requires a running us
 # Follow the same per-user location as the CLI, also supported by Podman 5.
 units="${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd"
 [[ "$units" = /* ]] || fail "use an absolute user config directory"
-nodes=(ed-a ed-b)
-# Guard the shared rig's reserved names, including the helpers its rig_down removes.
-for item in ed-a ed-b ed-a-init ed-b-init ed-a-salvage ed-b-salvage ed-m ed-m-init; do
+nodes=("${RIG}-a" "${RIG}-b")
+# Refuse a collision before writing any systemd units.
+for item in ${RIG}-a ${RIG}-b ${RIG}-a-init ${RIG}-b-init ${RIG}-a-salvage ${RIG}-b-salvage ${RIG}-m ${RIG}-m-init; do
   if podman container exists "$item"; then fail "$item already exists"; fi
 done
-for item in ed-a-data ed-b-data ed-m-data; do
+for item in ${RIG}-a-data ${RIG}-b-data ${RIG}-m-data; do
   if podman volume exists "$item"; then fail "volume $item already exists"; fi
 done
-for item in ed-lan-a ed-lan-b ed-link; do
+for item in ${RIG}-lan-a ${RIG}-lan-b ${RIG}-link; do
   if podman network exists "$item"; then fail "network $item already exists"; fi
 done
 for item in "${nodes[@]}"; do
   [ ! -e "$units/$item.container" ] && [ ! -L "$units/$item.container" ] || fail "$item.container already exists"
   if systemctl --user cat "$item.service" >/dev/null 2>&1; then fail "$item.service already exists"; fi
 done
-WORK=$(mktemp -d) || exit 1
-export ETCDDUET_TEST_DIR=$WORK
 mkdir -p "$units" || exit 1
 
 cleanup() {
-  local item
+  local result=$? item
   for item in "${nodes[@]}"; do
     systemctl --user stop "$item.service" >/dev/null 2>&1
     rm -f "$units/$item.container"
   done
   systemctl --user daemon-reload
   rig_down
-  rm -rf "${WORK:?}"
+  finish_sandbox || result=1
+  exit "$result"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
@@ -56,8 +55,8 @@ move_node() {
   systemctl --user start "$name.service" || return 1
   wait_healthy
 }
-move_node Eb ed-b && move_node Ea ed-a || fail "move to Quadlet"
-for node in ed-b ed-a; do
+move_node Eb ${RIG}-b && move_node Ea ${RIG}-a || fail "move to Quadlet"
+for node in ${RIG}-b ${RIG}-a; do
   systemctl --user restart "$node.service" && wait_healthy || fail "restart $node"
 done
 q a put quadlet-test after-restart >/dev/null && same_index || fail "write on voter"

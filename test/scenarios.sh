@@ -16,7 +16,7 @@ ind() { sed 's/^/  | /'; }
 line() { grep -v '^{"level"' | tail -1 | cut -c1-220; }
 # member_id NODE-TO-ASK ADDRESS: the hex ID of the member with that address
 member_id() { q "$1" member list | grep "$2" | cut -d, -f1; }
-logcount() { $CT logs --since "$2" "ed-$1" 2>&1 | grep -c "$3"; }
+logcount() { $CT logs --since "$2" "${RIG}-$1" 2>&1 | grep -c "$3"; }
 
 header() {
   echo "etcdduet scenarios, $(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -59,7 +59,7 @@ sys.exit(0 if r["healthy"] and all(r["nodes"].values()) and not r["reasons"]
   out=$($P try b login); case "$out" in *"not supported for learner"*) ok "a password login (Authenticate) at the learner is refused: $out";; *) bad "login at the learner: $out";; esac
   out=$($P try b get --serializable --token-from a --key "$K_GEN"); case "$out" in 200*) ok "a token obtained from the lead is accepted by the learner for a serializable read";; *) bad "lead's token on the learner: $out";; esac
   out=$($P try a get --cert root --key "$K_GEN"); echo "  the root certificate through the JSON gateway, without a token: $out"
-  out=$($CT exec ed-a etcdctl --endpoints=https://127.0.0.1:2379 get x 2>&1 | grep -o '"msg":"[^"]*"' | head -1)
+  out=$($CT exec ${RIG}-a etcdctl --endpoints=https://127.0.0.1:2379 get x 2>&1 | grep -o '"msg":"[^"]*"' | head -1)
   echo "  etcdctl with --endpoints inside the node's container (which sets ETCDCTL_ENDPOINTS): $out"
   echo "  -- how long a write takes to reach the follow"
   j=$($P lag a b 200); echo "$j" > "$WORK/lag.json"
@@ -74,7 +74,7 @@ sys.exit(0 if r["healthy"] and all(r["nodes"].values()) and not r["reasons"]
   t0=$(ms); out=$(Ea verify --hash); rc=$?; [ $rc = 0 ] && ok "verify --hash: $out [$(( $(ms) - t0 )) ms]" || bad "verify --hash: $out"
   out=$(Ea verify --page 3 --prefix odd/); rc=$?
   [ $rc = 0 ] && case "$out" in *"$n keys under"*) ok "verify with 3 keys per request over $n keys with NUL bytes, bytes that are not UTF-8, a leading dash, a newline, an empty and a 1 MiB value: $out";; *) bad "odd keys: $out";; esac || bad "odd keys: $out"
-  echo "  memory of the two containers with 20000 small keys, as the runtime reports it: $($CT stats --no-stream --format '{{.Name}} {{.MemUsage}}' ed-a ed-b 2>/dev/null | tr '\n' ';')"
+  echo "  memory of the two containers with 20000 small keys, as the runtime reports it: $($CT stats --no-stream --format '{{.Name}} {{.MemUsage}}' ${RIG}-a ${RIG}-b 2>/dev/null | tr '\n' ';')"
   out=$(Ea backup); echo "$out" | head -1 | ind
   out=$(Eb backup --to "$WORK/e01-backup.db"); rc=$?
   [ $rc = 0 ] && [ "$(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$WORK/e01-backup.db")" = 0o600 ] && ok "backup --to on the follow: $(echo "$out" | head -1 | sed "s|$WORK|.work|g")" || bad "backup --to: $out"
@@ -104,7 +104,7 @@ with open(sys.argv[1], "wb") as f:
   rm -f "$WORK/last-good.db"
   rm -f "$WORK/e01-backup.db"
   echo "  -- an empty follow joins a lead that holds data"
-  $CT rm -f ed-b >/dev/null; $CT volume rm -f ed-b-data >/dev/null; rm -rf "$WORK/conf-b"
+  $CT rm -f ${RIG}-b >/dev/null; $CT volume rm ${RIG}-b-data >/dev/null; rm -rf "$WORK/conf-b"
   t0=$(ms); node_up b follow > "$WORK/up-b.out" 2>&1; rc=$?; t=$(( $(ms) - t0 ))
   [ $rc = 0 ] && ok "a new, empty follow joined the lead holding $(( 20000 + n )) keys: \`up\` returned after $t ms ($(cat "$WORK/up-b.out"))" || bad "join with data: $(cat "$WORK/up-b.out")"
   check "verify says IDENTICAL" Ea verify --wait 20
@@ -120,7 +120,7 @@ e02() { echo "== e02 (control) two voting members instead of a voter and a learn
   lease=$(q a lease grant 600 | sed -n 's/^lease \([0-9a-f]*\) granted.*/\1/p'); q a put --lease="$lease" leased 1 >/dev/null
   $P watch a w: --seconds 12 > "$WORK/e02-watch.json" &
   $P load --node a --seconds 10 --prefix w: --out "$WORK/e02.ack" --timeout 3 > "$WORK/e02.json" &
-  sleep 3; $CT kill -s KILL ed-b >/dev/null; t0=$(ms); sleep 2
+  sleep 3; $CT kill -s KILL ${RIG}-b >/dev/null; t0=$(ms); sleep 2
   out=$(q a --command-timeout=3s put after-kill 1 | line); echo "  a write on the surviving voter: $out"
   out=$(q a get --consistency=s leased | line); [ "$out" = 1 ] && ok "serializable reads still work on the surviving voter" || bad "serializable read: $out"
   out=$(q a --command-timeout=3s get leased | line); echo "  a linearizable read: $out"
@@ -130,7 +130,7 @@ e02() { echo "== e02 (control) two voting members instead of a voter and a learn
   echo "  client: $(J e02 acked) writes acknowledged before the other voter stopped, then every write failed: \"$(J e02 first_error)\" (first failure $(J e02 first_error_at_s) s into the load; $(J e02 errors) failures until the load ended)"
   [ "$(J e02 errors)" -gt 0 ] && ok "with two voters, losing either one stops every write: the pair is less available than one node alone" || bad "expected writes to fail with one of two voters gone"
   echo "  a watch that was open on the surviving voter the whole time: $(jf end < "$WORK/e02-watch.json"), $(jf events < "$WORK/e02-watch.json") events delivered"
-  $CT start ed-b >/dev/null; t0=$(ms)
+  $CT start ${RIG}-b >/dev/null; t0=$(ms)
   for i in $(seq 100); do q a --command-timeout=1s put back 1 2>/dev/null | grep -q '^OK' && break; sleep 0.1; done
   echo "  writes came back $(( $(ms) - t0 )) ms after the stopped voter's container was started again"
   out=$(Eb switch); rc=$?; echo "$out" | ind
@@ -142,7 +142,7 @@ e03() { echo "== e03 the follow stops and comes back while a client writes to th
   local out rc t0 t
   fresh || return
   $P load --node a --seconds 14 --prefix w: --rate 300 --out "$WORK/e03.ack" > "$WORK/e03.json" &
-  sleep 3; $CT stop -t 10 ed-b >/dev/null; sleep 5
+  sleep 3; $CT stop -t 10 ${RIG}-b >/dev/null; sleep 5
   out=$(Ea status); rc=$?; [ $rc = 1 ] && ok "status on the lead says DEGRADED while the follow is down" || bad "status with the follow down (rc=$rc)"
   t0=$(ms); out=$(Eb up 2>&1); rc=$?; t=$(( $(ms) - t0 )); echo "$out" | ind
   wait
@@ -163,7 +163,7 @@ kill_run() {
   $P load --node a --seconds 7 --prefix w: --out "$WORK/kill.ack" --timeout 1 "$@" > "$WORK/kill.json" &
   sleep 3
   [ "$cut" = 0 ] || { linkcut follow || { abandon; return 1; }; sleep "$cut"; }
-  $CT kill -s KILL ed-a >/dev/null; wait; sleep 1
+  $CT kill -s KILL ${RIG}-a >/dev/null; wait; sleep 1
   pr=$($P try b get --serializable --token-file "$WORK/token" --key "$K_GEN") || { echo "  cannot read the follow: $pr"; ports_ok; return 1; }
   pr=$(ETCDDUET_TOKEN_FILE=$WORK/token $P present b w: "$WORK/kill.ack"); LOST=$(echo "$pr" | jf missing)
   echo "  $label: $(J kill acked) acknowledged ($(J kill acked_per_s)/s), $LOST of them not on the follow$([ "$LOST" = 0 ] || echo " (the last $(echo "$pr" | jf missing_span_ms) ms of acknowledged writes)")"
@@ -188,9 +188,9 @@ e04() { echo "== e04 the lead is killed (SIGKILL) while a client writes"
   out=$($P try b login); echo "  a client that needs a new token (password login) on the orphaned follow: $out"
   out=$(q b --command-timeout=3s put x 1 | line); echo "  a write on the orphaned follow: $out"
   echo "  -- the orphaned follow's container restarts while the lead is still dead"
-  $CT restart -t 10 ed-b >/dev/null; sleep 10
+  $CT restart -t 10 ${RIG}-b >/dev/null; sleep 10
   out=$(q b --command-timeout=3s get --consistency=s "$K_GEN" | line); echo "  10 s after the restart, a serializable read: $out"
-  out=$($CT logs --since 12s ed-b 2>&1 | grep -o '"msg":"failed to publish[^"]*"' | head -1); echo "  its log: $out"
+  out=$($CT logs --since 12s ${RIG}-b 2>&1 | grep -o '"msg":"failed to publish[^"]*"' | head -1); echo "  its log: $out"
   out=$(Eb status); rc=$?; [ $rc = 1 ] && case "$out" in *"this node "*DOWN*|*"UNREACHABLE"*) ok "a learner that starts without its lead serves nothing at all, not even stale reads; status says so";; *) bad "status: $out";; esac
   echo "$out" | head -2 | ind
 }
@@ -206,17 +206,22 @@ e05() { echo "== e05 the link between the two servers is cut while a client writ
   t0=$(ms); out=$(q a --command-timeout=3s put e05/direct 1 | line); echo "  a write on the lead from inside its container during the cut (no port forwarding involved): $out, $(( $(ms) - t0 )) ms"
   r1=$(rev b); sleep 2; r2=$(rev b)
   [ -n "$r1" ] && [ "$r1" = "$r2" ] && ok "the follow's revision stands still ($r1) while the lead goes on (now $(rev a))" || bad "follow revision during the cut: $r1 then $r2"
-  linkheal; t0=$(ms)
-  same_index 30 && t=$(( $(ms) - t0 ))
+  linkheal || { wait; return 1; }
+  t0=$(ms)
+  if same_index 30; then
+    t=$(( $(ms) - t0 ))
+    ok "the follow was at the lead's raft index again within $t ms of the link coming back"
+  else
+    bad "the follow did not catch up after the link returned (lead $(sf a raftIndex), follow $(sf b raftIndex))"
+  fi
   wait
   echo "  client: $(J e05 acked) writes acknowledged, errors: $(J e05 errors); longest gap $(J e05 max_gap_ms) ms; last acknowledgement $(J e05 last_ack_at_s) s into the load"
   if [ "$(J e05 errors)" = 0 ]; then ok "the lead refused no write during the cut"; else
     bad "$(J e05 errors) writes failed: $(J e05 first_error) (first $(J e05 first_error_at_s) s into the load)"
-    echo "  the lead's log, warnings and errors of the last minute by kind: $($CT logs --since 60s ed-a 2>&1 | grep '"level":"\(warn\|error\)"' | grep -o '"msg":"[^"]*"' | sort | uniq -c | sort -rn | head -8 | tr '\n' ' ' | cut -c1-700)"
-    echo "  slow requests it logged: $($CT logs --since 60s ed-a 2>&1 | grep 'apply request took too long\|slow fdatasync\|waiting for ReadIndex' | grep -o '"took":"[^"]*"' | tr '\n' ' ' | cut -c1-300)"
+    echo "  the lead's log, warnings and errors of the last minute by kind: $($CT logs --since 60s ${RIG}-a 2>&1 | grep '"level":"\(warn\|error\)"' | grep -o '"msg":"[^"]*"' | sort | uniq -c | sort -rn | head -8 | tr '\n' ' ' | cut -c1-700)"
+    echo "  slow requests it logged: $($CT logs --since 60s ${RIG}-a 2>&1 | grep 'apply request took too long\|slow fdatasync\|waiting for ReadIndex' | grep -o '"took":"[^"]*"' | tr '\n' ' ' | cut -c1-300)"
   fi
-  ok "the follow was at the lead's raft index again within $t ms of the link coming back (measured in steps of about 250 ms)"
-  same_index 10; check "verify says IDENTICAL" Ea verify --wait 20
+  check "verify says IDENTICAL" Ea verify --wait 20
 }
 
 e06() { echo "== e06 the lead is gone: promote the follow"
@@ -246,7 +251,7 @@ e06() { echo "== e06 the lead is gone: promote the follow"
   lease=$(q a lease grant 120 | sed -n 's/^lease \([0-9a-f]*\) granted.*/\1/p'); q a put --lease="$lease" leased 1 >/dev/null
   $P fill a 1000 base: >/dev/null; same_index 10; sleep 20
   echo "  a lease of 120 s with one key, 20 s old on the lead: $(q a lease timetolive "$lease" --keys | line)"
-  r0=$(rev b); $CT kill -s KILL ed-a >/dev/null; sleep 1
+  r0=$(rev b); $CT kill -s KILL ${RIG}-a >/dev/null; sleep 1
   out=$(Eb promote --accept-data-loss --bump-revision 0 2>&1); rc=$?
   [ $rc = 0 ] && ok "promote --bump-revision 0: $(echo "$out" | sed -n 's/^\(PROMOTED in [0-9]* ms\).*/\1/p'); revision $r0 before, $(rev b) after (it goes on where the follow was)" || bad "promote --bump-revision 0 (rc=$rc): $out"
   out=$(q b lease timetolive "$lease" --keys | line); echo "  the lease on the promoted node: $out"
@@ -260,7 +265,7 @@ e06() { echo "== e06 the lead is gone: promote the follow"
   echo "  -- the follow was restarted after the lead died, so it serves nothing: promote from its database file"
   fresh || return
   $P fill a 5000 base: >/dev/null; same_index 10; r0=$(rev b)
-  $CT kill -s KILL ed-a >/dev/null; $CT restart -t 10 ed-b >/dev/null; sleep 3
+  $CT kill -s KILL ${RIG}-a >/dev/null; $CT restart -t 10 ${RIG}-b >/dev/null; sleep 3
   t0=$(ms); out=$(Eb promote --accept-data-loss 2>&1); rc=$?; t=$(( $(ms) - t0 ))
   echo "$out" | grep -E 'does not answer|database file|^PROMOTED|keys as of' | ind
   [ $rc = 0 ] && [ "$(role b)" = lead ] && ok "promote worked from the stopped learner's database file in $t ms" || bad "promote from the database file (rc=$rc): $out"
@@ -279,7 +284,7 @@ e07() { echo "== e07 the old lead comes back after a promote: guard, rejoin, and
   t0=$(ms); out=$(Ea rejoin --yes 2>&1); rc=$?; t=$(( $(ms) - t0 )); echo "$out" | sed -n '/^REJOINED/,$p' | ind
   [ $rc = 0 ] && [ "$(role a)" = follow ] && ok "rejoin --yes: the old lead follows the new one, $t ms for the command" || bad "rejoin (rc=$rc): $out"
   echo "  where the time of that join went, from the joining node's own log (time of day, message):"
-  $CT logs ed-a 2>&1 | python3 -c '
+  $CT logs ${RIG}-a 2>&1 | python3 -c '
 import json, sys
 want = ("starting an etcd server", "receiving database snapshot", "applied snapshot", "failed to publish local member", "published local member", "ready to serve client requests")
 for line in sys.stdin:
@@ -312,8 +317,8 @@ e08() { echo "== e08 split brain: the link is cut, the follow is promoted, both 
   [ "$(role a)" = lead ] && [ "$(role b)" = lead ] && ok "both nodes are leads and both accepted writes" || bad "roles: A=$(role a), B=$(role b)"
   linkheal; sleep 8
   echo "  8 s after the link came back: containers A=$(state a) B=$(state b); neither joined the other"
-  echo "  A's log since then: $($CT logs --since 9s ed-a 2>&1 | grep -c 'cluster ID mismatch') lines with \"cluster ID mismatch\", for example: $($CT logs --since 9s ed-a 2>&1 | grep 'cluster ID mismatch' | grep -o '"msg":"[^"]*"' | sort | uniq -c | sort -rn | head -1)"
-  echo "  B's log since then: $($CT logs --since 9s ed-b 2>&1 | grep -c 'cluster ID mismatch') such lines; panics on either: $($CT logs ed-a 2>&1 | grep -c '^panic')/$($CT logs ed-b 2>&1 | grep -c '^panic')"
+  echo "  A's log since then: $($CT logs --since 9s ${RIG}-a 2>&1 | grep -c 'cluster ID mismatch') lines with \"cluster ID mismatch\", for example: $($CT logs --since 9s ${RIG}-a 2>&1 | grep 'cluster ID mismatch' | grep -o '"msg":"[^"]*"' | sort | uniq -c | sort -rn | head -1)"
+  echo "  B's log since then: $($CT logs --since 9s ${RIG}-b 2>&1 | grep -c 'cluster ID mismatch') such lines; panics on either: $($CT logs ${RIG}-a 2>&1 | grep -c '^panic')/$($CT logs ${RIG}-b 2>&1 | grep -c '^panic')"
   out=$(Ea status); rc=$?; echo "$out" | ind
   [ $rc = 1 ] && case "$out" in *"TWO CLUSTERS"*) ok "status says TWO CLUSTERS";; *) bad "status: no TWO CLUSTERS line";; esac || bad "status (rc=$rc)"
   local degraded check_rc
@@ -341,16 +346,16 @@ e09() { echo "== e09 guard: a node restarts without anybody looking"
   rig_down; mkdir -p "$WORK"; rig_nets || return
   [ -s "$WORK/secret" ] || $E secret --host "$IP_A" --host "$IP_B" --out "$WORK/secret" >/dev/null
   node_up a lead >/dev/null 2>&1 || { bad "lead up"; return; }
-  $CT stop -t 10 ed-a >/dev/null
+  $CT stop -t 10 ${RIG}-a >/dev/null
   out=$(Ea up 2>&1); rc=$?; [ $rc = 0 ] && ok "it may start alone: $(echo "$out" | head -1 | cut -c1-160)" || bad "lone lead restart (rc=$rc): $out"
   echo "  -- the lead restarts, the follow is running"
   fresh || return
-  $CT stop -t 10 ed-a >/dev/null
+  $CT stop -t 10 ${RIG}-a >/dev/null
   t0=$(ms); out=$(Ea up 2>&1); rc=$?; t=$(( $(ms) - t0 ))
   [ $rc = 0 ] && ok "it may start ($t ms): $(echo "$out" | head -1 | cut -c1-160)" || bad "lead restart (rc=$rc): $out"
   wait_healthy; check "status says HEALTHY afterwards" Ea status
   echo "  -- both servers were off (power loss)"
-  $CT stop -t 10 ed-a ed-b >/dev/null
+  $CT stop -t 10 ${RIG}-a ${RIG}-b >/dev/null
   out=$(Ea up 2>&1); rc=$?
   [ $rc = 1 ] && [ "$(state a)" != running ] && ok "the lead first, the follow still off: refused. $(echo "$out" | head -1 | cut -c1-230)" || bad "lead with the peer off (rc=$rc): $out"
   out=$(Eb up --wait 5 2>&1); rc=$?
@@ -358,27 +363,27 @@ e09() { echo "== e09 guard: a node restarts without anybody looking"
   t0=$(ms); out=$(Ea up 2>&1); rc=$?; t=$(( $(ms) - t0 ))
   [ $rc = 0 ] && ok "the lead again, now that the follow's container runs ($t ms): $(echo "$out" | head -1 | cut -c1-330)" || bad "lead after the follow started (rc=$rc): $out"
   wait_healthy && ok "the pair is HEALTHY again without anybody deciding anything" || bad "pair after both restarted"
-  $CT stop -t 10 ed-a ed-b >/dev/null
+  $CT stop -t 10 ${RIG}-a ${RIG}-b >/dev/null
   ( sleep 6; Eb up --wait 1 >/dev/null 2>&1 ) &
   t0=$(ms); out=$(Ea up --wait-peer 60 2>&1); rc=$?; t=$(( $(ms) - t0 )); wait
   [ $rc = 0 ] && ok "\`up --wait-peer 60\` on the lead, the follow's container started 6 s later: the lead was up after $t ms" || bad "up --wait-peer (rc=$rc): $out"
   echo "  -- the old lead comes back after the follow was promoted"
-  wait_healthy; $CT kill -s KILL ed-a >/dev/null; sleep 1
+  wait_healthy; $CT kill -s KILL ${RIG}-a >/dev/null; sleep 1
   Eb promote --accept-data-loss >/dev/null 2>&1 || { bad "promote"; return; }
   out=$(Ea guard 2>&1); rc=$?
   [ $rc = 1 ] && ok "guard, the new lead reachable: $(echo "$out" | cut -c1-200)" || bad "guard with a promoted peer (rc=$rc): $out"
-  $CT pause ed-b >/dev/null
+  $CT pause ${RIG}-b >/dev/null
   out=$(Ea guard 2>&1); rc=$?
   [ $rc = 1 ] && ok "guard, the new lead unreachable (its container is paused): $(echo "$out" | cut -c1-200)" || bad "guard with an unreachable peer (rc=$rc): $out"
   out=$(Ea guard --when-peer-unreachable start 2>&1); rc=$?
   [ $rc = 0 ] && ok "guard --when-peer-unreachable start lets it through and says what that risks: $(echo "$out" | cut -c1-260)" || bad "guard --when-peer-unreachable start (rc=$rc): $out"
-  $CT unpause ed-b >/dev/null
-  $CT start ed-a >/dev/null; sleep 2
+  $CT unpause ${RIG}-b >/dev/null
+  $CT start ${RIG}-a >/dev/null; sleep 2
   [ "$(role a)" = lead ] && [ "$(q a put x 1 | line)" = OK ] && ok "a bare \`$CT start\` asks nobody: the old lead is up and accepts writes next to the new one (two clusters)" || bad "bare start of the old lead: role $(role a)"
   echo "  -- a lead whose data volume was emptied"
   fresh || return
   $P fill a 1000 base: >/dev/null; same_index 10
-  Ea down >/dev/null; $CT volume rm -f ed-a-data >/dev/null
+  Ea down >/dev/null; $CT volume rm ${RIG}-a-data >/dev/null
   out=$(Ea up 2>&1); rc=$?
   [ $rc = 1 ] && ok "etcd refuses to start on the empty directory instead of creating a new, empty cluster: $(echo "$out" | grep -o '"msg":"[^"]*","error":"[^"]*"' | tail -1 | cut -c1-200)" || bad "lead on an emptied volume (rc=$rc): $out"
   out=$(q b get --consistency=s --prefix base: --keys-only --limit 1 -w json | line | jf count); [ "$out" = 1000 ] && ok "the follow still has its 1000 keys" || bad "follow after the lead's volume was emptied: $out"
@@ -397,11 +402,11 @@ e10() { echo "== e10 planned switch (always run on the node that takes over)"
   echo "  client (it retries a refused write on the other node): $(J e10a acked) writes acknowledged, $(J e10a errors) refused: \"$(J e10a first_error)\"; longest gap between two acknowledgements $(J e10a max_gap_ms) ms (normally $(J e10a median_gap_ms) ms)"
   out=$($P present b w1: "$WORK/e10a.ack"); [ "$(echo "$out" | jf missing)" = 0 ] && ok "all $(echo "$out" | jf acked) acknowledged writes are on the new lead" || bad "$(echo "$out" | jf missing) acknowledged writes are missing"
   for i in $(seq 50); do [ "$(state a)" != running ] && break; sleep 0.2; done
-  [ "$(state a)" != running ] && ok "the old lead was removed and its etcd stopped by itself (container: $(state a)): $($CT logs ed-a 2>&1 | grep -o '"msg":"[^"]*removed[^"]*"' | tail -1 | cut -c1-150)" || bad "the old lead's container is still $(state a)"
+  [ "$(state a)" != running ] && ok "the old lead was removed and its etcd stopped by itself (container: $(state a)): $($CT logs ${RIG}-a 2>&1 | grep -o '"msg":"[^"]*removed[^"]*"' | tail -1 | cut -c1-150)" || bad "the old lead's container is still $(state a)"
   out=$(Eb status); rc=$?; [ $rc = 1 ] && ok "status on the new lead says DEGRADED until the other node rejoins" || bad "status (rc=$rc)"
   out=$(Ea up 2>&1); rc=$?; [ $rc = 1 ] && [ "$(state a)" != running ] && ok "\`up\` on the old lead is refused: $(echo "$out" | head -1 | cut -c1-220)" || bad "up on the removed node (rc=$rc): $out"
-  $CT start ed-a >/dev/null 2>&1; sleep 4
-  echo "  a bare \`$CT start\` of the removed old lead: container $(state a) after 4 s; its last log line: $($CT logs --tail 1 ed-a 2>&1 | grep -o '"msg":"[^"]*"' | cut -c1-160)"
+  $CT start ${RIG}-a >/dev/null 2>&1; sleep 4
+  echo "  a bare \`$CT start\` of the removed old lead: container $(state a) after 4 s; its last log line: $($CT logs --tail 1 ${RIG}-a 2>&1 | grep -o '"msg":"[^"]*"' | cut -c1-160)"
   t0=$(ms); out=$(Ea rejoin --yes 2>&1); rc=$?; echo "$out" | sed -n '/^REJOINED/p' | ind
   [ $rc = 0 ] && [ "$(role a)" = follow ] && ok "rejoin --yes on the old lead brings it back as the follow ($(( $(ms) - t0 )) ms for the command)" || bad "rejoin after switch (rc=$rc): $out"
   check "verify says IDENTICAL" Ea verify --wait 20
@@ -438,7 +443,7 @@ e10() { echo "== e10 planned switch (always run on the node that takes over)"
   echo "  time from the command until the old lead was removed, and in brackets how long there were two voting members (ms):$c"
   wait_healthy; check "the pair is HEALTHY after six switches" Ea status
   out="A=$(role a) B=$(role b)"
-  $CT restart -t 10 ed-a ed-b >/dev/null; sleep 3; wait_healthy
+  $CT restart -t 10 ${RIG}-a ${RIG}-b >/dev/null; sleep 3; wait_healthy
   [ "A=$(role a) B=$(role b)" = "$out" ] && ok "both containers restarted by the runtime: the roles are as they were ($out)" || bad "roles after a restart: A=$(role a) B=$(role b), before $out"
   echo "  -- switch when the two nodes cannot see each other"
   linkcut || { abandon; return; }; sleep 1
@@ -466,7 +471,7 @@ e11() { echo "== e11 the learner is behind: etcd refuses to make it a voter"
 e12() { echo "== e12 the follow is away for a long time; the lead compacts and defragments meanwhile"
   local out rc t0 t r
   fresh || return
-  $CT stop -t 10 ed-b >/dev/null
+  $CT stop -t 10 ${RIG}-b >/dev/null
   t=$($P puts a 12000 s:); r=$(rev a)
   echo "  12000 single writes on the lead while the follow was down took $t ms; revision $r"
   out=$(q a compaction "$r" | line); echo "  compaction: $out"
@@ -474,7 +479,7 @@ e12() { echo "== e12 the follow is away for a long time; the lead compacts and d
   t0=$(ms); out=$(Eb up 2>&1); rc=$?
   same_index 60; t=$(( $(ms) - t0 ))
   [ $rc = 0 ] && ok "the follow was started and at the lead's raft index $t ms later" || bad "follow restart (rc=$rc): $out"
-  echo "  the lead sent a database snapshot: $(logcount a 60s 'sent database snapshot') times; the follow's log says: $($CT logs --since 60s ed-b 2>&1 | grep -o '"msg":"[^"]*snapshot[^"]*"' | sort | uniq -c | tr '\n' ' ' | cut -c1-300)"
+  echo "  the lead sent a database snapshot: $(logcount a 60s 'sent database snapshot') times; the follow's log says: $($CT logs --since 60s ${RIG}-b 2>&1 | grep -o '"msg":"[^"]*snapshot[^"]*"' | sort | uniq -c | tr '\n' ' ' | cut -c1-300)"
   check "verify says IDENTICAL" Ea verify --wait 20
   out=$(Ea verify --hash); rc=$?; echo "  verify --hash right after the compaction (exit $rc): $out"
   Ea status >/dev/null
@@ -487,7 +492,7 @@ e14() { echo "== e14 (control) two independent clusters and etcdctl make-mirror 
   [ -s "$WORK/secret" ] || $E secret --host "$IP_A" --host "$IP_B" --out "$WORK/secret" >/dev/null
   node_up a lead >/dev/null 2>&1 && node_up b lead >/dev/null 2>&1 || { bad "two leads"; return; }
   # the mirror process runs next to the destination (in B's container) and watches the source A across the link
-  mirror() { $CT exec -e "ETCDCTL_ENDPOINTS=https://$IP_A:2379" ed-b etcdctl make-mirror --dest-cacert=/etc/etcdduet/ca.crt --dest-cert=/etc/etcdduet/root.crt --dest-key=/etc/etcdduet/root.key --dest-insecure-transport=false "https://127.0.0.1:2379" > "$WORK/mirror.out" 2>&1 & pid=$!; }
+  mirror() { $CT exec -e "ETCDCTL_ENDPOINTS=https://$IP_A:2379" ${RIG}-b etcdctl make-mirror --dest-cacert=/etc/etcdduet/ca.crt --dest-cert=/etc/etcdduet/root.crt --dest-key=/etc/etcdduet/root.key --dest-insecure-transport=false "https://127.0.0.1:2379" > "$WORK/mirror.out" 2>&1 & pid=$!; }
   kv() { qs "$1" get "$2" -w json | python3 -c 'import json, sys
 k = (json.load(sys.stdin).get("kvs") or [{}])[0]
 print("version %s, mod_revision %s, lease %s" % (k.get("version"), k.get("mod_revision"), k.get("lease", 0)) if k else "no such key")'; }
@@ -498,7 +503,7 @@ print("version %s, mod_revision %s, lease %s" % (k.get("version"), k.get("mod_re
   echo "  m/leader (written with a lease) on the source: $(kv a m/leader); on the mirror: $(kv b m/leader)"
   case "$(kv b m/leader)" in *"lease 0") ok "a key that has a lease on the source (a leader key) arrives on the mirror without one: it will never expire there";; *) bad "lease on the mirror: $(kv b m/leader)";; esac
   echo "  -- the mirror process is away for a while (its container restarts, which ends it)"
-  $CT restart -t 10 ed-b >/dev/null; wait $pid 2>/dev/null
+  $CT restart -t 10 ${RIG}-b >/dev/null; wait $pid 2>/dev/null
   for i in $(seq 50); do q b --command-timeout=1s get x >/dev/null 2>&1 && break; sleep 0.2; done
   q a del m/gone >/dev/null; q a put m/k2 v >/dev/null
   mirror; sleep 3
@@ -510,7 +515,7 @@ print("version %s, mod_revision %s, lease %s" % (k.get("version"), k.get("mod_re
   if kill -0 $pid 2>/dev/null; then out="still running"; else wait $pid; out="ended with exit $?"; fi
   echo "  the make-mirror process: $out; what it printed last: $(grep -v '^{"level":"info"' "$WORK/mirror.out" | tail -1 | cut -c1-260)"
   echo "  on the mirror: m/during-cut-1 = '$(q b get --print-value-only m/during-cut-1 | line)', m/after-heal = '$(q b get --print-value-only m/after-heal | line)'"
-  kill $pid 2>/dev/null; $CT restart -t 5 ed-b >/dev/null 2>&1
+  kill $pid 2>/dev/null; $CT restart -t 5 ${RIG}-b >/dev/null 2>&1
   unset -f mirror kv
 }
 
@@ -529,7 +534,7 @@ e15() { local n=${E15_KEYS:-100000}
   [ $rc = 0 ] && ok "verify while a client writes $(J e15 acked_per_s) keys/s: $out" || bad "verify under load: $out"
   t0=$(ms); out=$(Ea backup --to "$WORK/e15-backup.db"); rc=$?; [ $rc = 0 ] && ok "$(echo "$out" | head -1 | sed "s|$WORK|.work|g") [$(( $(ms) - t0 )) ms]" || bad "backup: $out"
   rm -f "$WORK/e15-backup.db"
-  echo "  memory of the two containers, as the runtime reports it: $($CT stats --no-stream --format '{{.Name}} {{.MemUsage}}' ed-a ed-b 2>/dev/null | tr '\n' ';')"
+  echo "  memory of the two containers, as the runtime reports it: $($CT stats --no-stream --format '{{.Name}} {{.MemUsage}}' ${RIG}-a ${RIG}-b 2>/dev/null | tr '\n' ';')"
 }
 
 e16() { echo "== e16 TLS and authentication: what is refused, and where the secrets are"
@@ -544,7 +549,7 @@ e16() { echo "== e16 TLS and authentication: what is refused, and where the secr
   out=$($P peerport b node); case "$out" in 200*) ok "the node certificate is let in, also from an address that is not in the certificate (this host, through the runtime's port forwarding): $out";; *) bad "node certificate on the peer port: $out";; esac
   out=$($P peerport b client); case "$out" in 200*) bad "the application certificate was let in on the peer port";; *) ok "the application certificate is refused there: $out";; esac
   out=$($P peerport b root); case "$out" in 200*) bad "the root client certificate was let in on the peer port";; *) ok "and so is root's client certificate: $out";; esac
-  echo "  the follow's log about it: $($CT logs --since 10s ed-b 2>&1 | grep 'rejected connection on peer endpoint' | grep -o '"error":"[^"]*"' | sort | uniq -c | tr '\n' ' ')"
+  echo "  the follow's log about it: $($CT logs --since 10s ${RIG}-b 2>&1 | grep 'rejected connection on peer endpoint' | grep -o '"error":"[^"]*"' | sort | uniq -c | tr '\n' ' ')"
   echo "  -- an application user that may only touch app/ (its password goes to etcdctl on standard input)"
   ( umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(24))' > "$WORK/app.pw" )
   out=$(Ea ctl -- user add app --interactive=false < "$WORK/app.pw" 2>&1 | line); echo "  etcdduet ctl -- user add app --interactive=false < FILE: $out"
@@ -566,14 +571,14 @@ PY
   out=$(ETCDDUET_TEST_PORT_A=$PA $P try a get --cert root --conf "$WORK/other" --key x); echo "  a root certificate from another \`etcdduet secret\` (another CA): $out"
   case "$out" in 200*) bad "a foreign certificate was let in";; *) ok "refused";; esac
   echo "  -- a follow that was given another secret file"
-  $CT rm -f ed-b >/dev/null; $CT volume rm -f ed-b-data >/dev/null; rm -rf "$WORK/conf-b"
+  $CT rm -f ${RIG}-b >/dev/null; $CT volume rm ${RIG}-b-data >/dev/null; rm -rf "$WORK/conf-b"
   before=$(q a member list | sort)
   read -ra o <<< "$(node_opts b | sed "s|$WORK/secret|$WORK/other/secret|")"
-  out=$($E up --name ed-b --conf "$WORK/conf-b" --role follow "${o[@]}" 2>&1); rc=$?
+  out=$($E up --name ${RIG}-b --conf "$WORK/conf-b" --role follow "${o[@]}" 2>&1); rc=$?
   [ $rc != 0 ] && [ "$(q a member list | sort)" = "$before" ] && ok "it cannot join, and the lead's member list is unchanged: $(echo "$out" | tail -1 | cut -c1-200)" || bad "follow with a foreign secret (rc=$rc): $out"
   rm -rf "$WORK/conf-b" "$WORK/other"
   read -ra o <<< "$(node_opts b)"
-  chmod 644 "$WORK/secret"; out=$($E up --name ed-b --conf "$WORK/conf-b" --role follow "${o[@]}" 2>&1); rc=$?; chmod 600 "$WORK/secret"
+  chmod 644 "$WORK/secret"; out=$($E up --name ${RIG}-b --conf "$WORK/conf-b" --role follow "${o[@]}" 2>&1); rc=$?; chmod 600 "$WORK/secret"
   [ $rc = 2 ] && ok "a secret file that others can read is not used: $(echo "$out" | cut -c1-140 | sed "s|$WORK|.work|g")" || bad "secret file mode 644 accepted (rc=$rc)"
   rm -rf "$WORK/conf-b"
   node_up b follow > "$WORK/up-b.out" 2>&1 || bad "follow with the right secret: $(cat "$WORK/up-b.out")"
@@ -582,7 +587,7 @@ PY
   [ "$bad_files" = 0 ] && ok "every file under the two config directories and the secret file has mode 0600 ($(find "$WORK/conf-a" "$WORK/conf-b" -type f | wc -l | tr -d ' ') files); the directories: $(python3 -c 'import os, sys; print(" ".join(oct(os.stat(p).st_mode & 0o777) for p in sys.argv[1:]))' "$WORK/conf-a" "$WORK/conf-a/mount")" || bad "$bad_files files are not 0600"
   pw=$(cat "$WORK/conf-a/root.pw")
   Ea status > "$WORK/leak.txt" 2>&1; Ea verify >> "$WORK/leak.txt" 2>&1; Ea backup >> "$WORK/leak.txt" 2>&1; node_up a lead --dry-run >> "$WORK/leak.txt" 2>&1
-  $CT inspect ed-a ed-b >> "$WORK/leak.txt" 2>&1; $CT logs ed-a >> "$WORK/leak.txt" 2>&1; $CT logs ed-b >> "$WORK/leak.txt" 2>&1; cat "$WORK"/up-*.out >> "$WORK/leak.txt"
+  $CT inspect ${RIG}-a ${RIG}-b >> "$WORK/leak.txt" 2>&1; $CT logs ${RIG}-a >> "$WORK/leak.txt" 2>&1; $CT logs ${RIG}-b >> "$WORK/leak.txt" 2>&1; cat "$WORK"/up-*.out >> "$WORK/leak.txt"
   if grep -q -F "$pw" "$WORK/leak.txt" || grep -q "PRIVATE KEY" "$WORK/leak.txt"; then bad "a secret shows up in command output, container settings or logs"; else ok "root's password and the private keys appear in no command output, not in \`$CT inspect\` (command line, environment) and not in the containers' logs ($(wc -l < "$WORK/leak.txt" | tr -d ' ') lines searched)"; fi
   rm -f "$WORK/leak.txt"
   out=$(Ea quadlet --dry-run); case "$out" in *"ExecStartPre="*" guard "*) ok "quadlet --dry-run prints a unit whose start runs the guard first (the unit itself was never started: no Podman here)";; *) bad "quadlet: $out";; esac
@@ -591,6 +596,10 @@ PY
 e19() { echo "== e19 bundle and load: the image and the tool as one file, for a server without a registry"
   local out rc id0 id1 t0 f=$WORK/etcdduet-bundle.tar
   rig_down; mkdir -p "$WORK"; rm -f "$f"
+  local offline
+  offline=$(sandbox_image) || { bad "cannot create test image tag"; return; }
+  local IMG=$offline
+  local -x ETCDDUET_IMAGE=$offline
   id0=$($CT image inspect -f '{{.Id}}' "$IMG")
   t0=$(ms); out=$($E bundle --out "$f"); rc=$?; echo "$out" | sed "s|$WORK|.work|g" | ind
   [ $rc = 0 ] && ok "bundle wrote $(python3 -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$f") bytes in $(( $(ms) - t0 )) ms; it holds: $(tar -tf "$f" | tr '\n' ' ')" || { bad "bundle (rc=$rc)"; return; }
@@ -604,11 +613,11 @@ PY
   [ $rc = 1 ] && ok "a bundle with one byte changed is refused: $(echo "$out" | cut -c1-150 | sed "s|$WORK|.work|g")" || bad "damaged bundle (rc=$rc): $out"
   rm -f "$f.bad"
   $CT image rm "$IMG" >/dev/null 2>&1
-  if $CT image inspect "$IMG" >/dev/null 2>&1; then bad "could not remove the image to test loading it"; return; fi
+  if $CT image inspect "$IMG" >/dev/null 2>&1; then bad "could not remove the test image tag"; return; fi
   mkdir -p "$WORK/bin"
   t0=$(ms); out=$($E load --in "$f" --install "$WORK/bin"); rc=$?; echo "$out" | sed "s|$WORK|.work|g" | ind
   id1=$($CT image inspect -f '{{.Id}}' "$IMG" 2>/dev/null)
-  [ $rc = 0 ] && [ -n "$id1" ] && ok "the image was removed from this machine and loaded again from the bundle in $(( $(ms) - t0 )) ms (id before $(echo "$id0" | cut -c8-19), after $(echo "$id1" | cut -c8-19))" || bad "load (rc=$rc)"
+  [ $rc = 0 ] && [ -n "$id0" ] && [ "$id0" = "$id1" ] && ok "the missing test image tag was restored from the bundle in $(( $(ms) - t0 )) ms (id before $(echo "$id0" | cut -c8-19), after $(echo "$id1" | cut -c8-19))" || bad "load (rc=$rc)"
   [ "$("$WORK/bin/etcdduet" --version)" = "$($E --version)" ] && ok "the etcdduet from the bundle runs: $("$WORK/bin/etcdduet" --version)" || bad "bundled tool"
   rm -rf "${WORK:?}/bin" "$f"
   fresh && ok "a pair starts from the loaded image" || bad "pair from the loaded image"
@@ -623,7 +632,7 @@ e20() { echo "== e20 the data in a directory of the host instead of a named volu
   echo "  what etcd made of the directory: $(ls "$WORK/data-a" | tr '\n' ' '); mode of gen-1 as the host sees it: $(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$WORK/data-a/gen-1")"
   out=$(Eb switch 2>&1); rc=$?; [ $rc = 0 ] && ok "switch: $(echo "$out" | grep '^switched' | cut -c1-120)" || bad "switch on host directories (rc=$rc): $out"
   out=$(Ea rejoin --yes 2>&1); rc=$?; [ $rc = 0 ] && ok "rejoin: $(echo "$out" | grep '^REJOINED' | cut -c1-120)" || bad "rejoin on host directories (rc=$rc): $out"
-  $CT kill -s KILL ed-b >/dev/null; sleep 1
+  $CT kill -s KILL ${RIG}-b >/dev/null; sleep 1
   out=$(Ea promote --accept-data-loss 2>&1); rc=$?; [ $rc = 0 ] && ok "promote: $(echo "$out" | grep '^PROMOTED' | cut -c1-120)" || bad "promote on host directories (rc=$rc): $out"
   out=$(Eb rejoin --yes 2>&1); rc=$?; [ $rc = 0 ] && ok "rejoin: $(echo "$out" | grep '^REJOINED' | cut -c1-120)" || bad "rejoin on host directories (rc=$rc): $out"
   echo "  directories on the host afterwards: A: $(ls "$WORK/data-a" | tr '\n' ' ') B: $(ls "$WORK/data-b" | tr '\n' ' ')"
@@ -647,9 +656,9 @@ e21() { echo "== e21 a new follow joins through a database snapshot while nobody
     t0=$(ms); out=$(ETCDDUET_TEST_NO_NUDGE=1 Eb rejoin --yes --fresh --wait 6 2>&1); rc=$?
     if [ $rc = 0 ]; then echo "  attempt $k: $(echo "$out" | sed -n 's/^REJOINED in \([0-9]* ms\).*caught up to revision [0-9]* \([0-9]* ms\).*/joined in \1, answering \2 after its container started/p')"; continue; fi
     seen=$(( seen + 1 )); sleep 4; t=$(( $(ms) - t0 ))
-    n=$($CT logs ed-b 2>&1 | grep -c 'too many requests'); b=$($CT logs ed-b 2>&1 | wc -c | tr -d ' ')
+    n=$($CT logs ${RIG}-b 2>&1 | grep -c 'too many requests'); b=$($CT logs ${RIG}-b 2>&1 | wc -c | tr -d ' ')
     echo "  attempt $k: no answer. The new follow's log $t ms after the command started: $n lines 'failed to publish local member to cluster through raft ... etcdserver: too many requests', $b bytes in all; role as it answers: '$(role b)'"
-    [ $seen = 1 ] && echo "  what it had logged before that: $($CT logs ed-b 2>&1 | grep -v 'too many requests' | grep -o '"msg":"[^"]*\(applied snapshot\|elected leader\|published local member\|ready to serve\)[^"]*"' | cut -c1-90 | tr '\n' ' ')"
+    [ $seen = 1 ] && echo "  what it had logged before that: $($CT logs ${RIG}-b 2>&1 | grep -v 'too many requests' | grep -o '"msg":"[^"]*\(applied snapshot\|elected leader\|published local member\|ready to serve\)[^"]*"' | cut -c1-90 | tr '\n' ' ')"
     t0=$(ms); q a put e21/one-write "$k" >/dev/null
     for i in $(seq 100); do [ "$(role b)" = follow ] && break; sleep 0.1; done
     [ "$(role b)" = follow ] && ok "attempt $k: one write on the lead, and the follow answers $(( $(ms) - t0 )) ms later" || bad "attempt $k: the follow does not answer after a write on the lead"
@@ -658,12 +667,12 @@ e21() { echo "== e21 a new follow joins through a database snapshot while nobody
   echo "  -- the same join the way etcdduet does it (a key under __etcdduet__/ is written on the lead once a second until the follow answers)"
   same_index 30
   out=$(Eb rejoin --yes --fresh 2>&1); rc=$?; echo "$out" | sed -n '/^REJOINED/p' | ind
-  n=$($CT logs ed-b 2>&1 | grep -c 'too many requests')
+  n=$($CT logs ${RIG}-b 2>&1 | grep -c 'too many requests')
   [ $rc = 0 ] && [ "$(role b)" = follow ] && ok "rejoin --fresh went through; lines with 'too many requests' in the follow's log: $n" || bad "rejoin on an idle pair (rc=$rc): $out"
   echo "  -- a follow that was away for 12000 writes is started by the runtime alone (as a systemd unit or \`$CT start\` would), nobody writes"
-  $CT stop -t 10 ed-b >/dev/null; t=$($P puts a 12000 u:)
-  $CT start ed-b >/dev/null; sleep 10
-  n=$($CT logs --since 12s ed-b 2>&1 | grep -c 'too many requests')
+  $CT stop -t 10 ${RIG}-b >/dev/null; t=$($P puts a 12000 u:)
+  $CT start ${RIG}-b >/dev/null; sleep 10
+  n=$($CT logs --since 12s ${RIG}-b 2>&1 | grep -c 'too many requests')
   echo "  10 s after the start: the follow answers as '$(role b)'; lines with 'too many requests' in its log since then: $n"
   out=$(Eb settle 2>&1); rc=$?; echo "$out" | ind
   [ $rc = 0 ] && [ "$(role b)" = follow ] && ok "\`etcdduet settle\` (the unit runs it after every start) leaves the follow answering" || bad "settle (rc=$rc): $out"

@@ -7,6 +7,10 @@ While the version is 0.x, any release may change commands, options or output.
 
 ## [Unreleased]
 
+- Isolate test containers, volumes, networks and files by run. `make clean`
+  lists runs. Use `make clean RUN=<run-id>` to remove one inactive run.
+- Use a temporary image tag for the offline restore drill. Preserve existing tags.
+
 - Record a rolling reboot on two guests, with checks and two-sided reads before and after every write.
 - Add English and Korean contributor instructions, branch guidelines and issue templates.
 - Check both identities, membership and leader agreement during a manual switch. Reconcile a lost transfer reply before removing a voter.
