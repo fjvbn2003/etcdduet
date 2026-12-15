@@ -7,7 +7,33 @@ While the version is 0.x, any release may change commands, options or output.
 
 ## [Unreleased]
 
+- If the removed member exits during a peer read after a planned
+  switch, retry the read once from a temporary client. Never replay
+  a membership change or write on this path.
+
+- Keep the start gate closed during Docker snapshot export. Inspect the
+  running image and data mount, then copy through a stopped read-only
+  reader. [Compare quorum and restore trials](test/results/quorum.md).
+- Check client receipt keys and modification revisions. Retry only the
+  affected learner range read briefly on a delayed auth entry.
+
+- Reject an unknown scenario before starting any containers. Count an
+  incomplete run or an empty scenario as a test failure.
+
+### Port defaults
+
+- **Breaking**. New host port mappings default to loopback. Set `--publish`
+  explicitly for a two-host deployment. Existing containers and units
+  keep their previous bindings. [Check your installation](docs/operations.md#port-settings).
+- Reject explicit port settings that differ from the saved configuration.
+
 ### Breaking changes
+
+- Require a temporary read-only bind mount for a directly managed etcd member.
+  `up` checks its identity and mount before restarting the stopped member.
+  Recreate older direct containers during a healthy maintenance window,
+  [learner first](docs/operations.md#upgrade-direct-containers).
+  A failed start or missing mount is never permission to promote.
 
 - Require a five-minute, single-use `promote --plan` confirmation, a
   separate `--peer-fenced` record and explicit acceptance of possible

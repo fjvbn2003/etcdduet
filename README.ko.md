@@ -50,8 +50,10 @@ etcdduet 은 파이썬 파일 하나(표준 라이브러리만 사용)이고, �
 >   watch 는 전부 다시 열어야 하고, 리비전은 1,000,000 만큼 앞으로 뜁니다. 리스는
 >   남고, 남은 시간은 처음부터 다시 셉니다.
 > - **돌아온 옛 lead 는 자기가 아직 lead 라고 믿습니다.** `etcdduet up` 과 systemd
->   유닛은 상대의 클러스터를 확인할 수 없는 기존 주 노드를 기본적으로 차단합니다. `docker
->   start` 를 직접 치면 아무에게도 묻지 않고, 클러스터가 둘이 됩니다.
+>   유닛은 상대의 클러스터를 확인할 수 없는 기존 주 노드를 기본적으로 차단합니다.
+>   새 독립 컨테이너는 실수로 런타임에서 직접 실행하는 경우도 차단합니다.
+>   [이전 컨테이너를 교체](docs/operations.ko.md#독립-컨테이너-교체)하고
+>   반드시 별도로 이전 서버를 격리하세요. [시험 결과](test/results/startup.md#한국어)
 >
 > 이 가운데 받아들일 수 없는 것이 있다면 세 번째 장비가 필요합니다.
 
@@ -79,9 +81,16 @@ Docker 28.0.4 와, 러너의 일반 사용자로 돌린 Podman 4.9.3 으로 돌�
   못합니다.
 - **멤버 셋**은 세 번째 장비가 있다면 언제나 옳은 답입니다.
 
+[두 투표자와 비투표 복제본의 차이](test/results/quorum.md#한국어)를 단절과 계획 전환
+실험으로 확인하세요. 기존 설치를 바꾸기 전에는 [재시작 차단 시험](test/results/startup.md#한국어)도
+확인하세요. 실수로 인한 시작을 막아도 이전 서버를 격리했다는 독립적인 확인이 필요합니다.
+
 ## 빠른 시작
 
-두 서버 모두에 Podman 또는 Docker(실측은 Docker 29.7.2 뿐), Python 3.6 이상,
+포트는 기본적으로 `127.0.0.1`에만 게시됩니다. 두 서버를 연결할 때는 아래 예시 주소를
+서로 통신할 수 있는 각 서버의 사설망 주소로 바꾸세요. [포트와 업그레이드](docs/operations.ko.md#포트-설정)
+
+두 서버 모두에 Podman 또는 Docker, Python 3.6 이상,
 이미지 `gcr.io/etcd-development/etcd:v3.7.4` 가 있어야 합니다. 포트 2379 와 2380
 이 상대 서버에서 닿아야 합니다. `openssl` 은 `etcdduet secret` 을 실행하는 곳에만
 필요합니다.
@@ -92,10 +101,12 @@ etcdduet secret --host 192.0.2.1 --host 192.0.2.2 --out etcdduet.secret
 # etcdduet.secret 을 두 서버에 복사합니다(권한 0600)
 
 # 서버 1
-etcdduet up --role lead --advertise 192.0.2.1 --peer 192.0.2.2 --secret-file etcdduet.secret
+etcdduet up --role lead --advertise 192.0.2.1 --peer 192.0.2.2 --secret-file etcdduet.secret \
+  --publish 192.0.2.1:2379:2379 --publish 192.0.2.1:2380:2380
 
 # 서버 2
-etcdduet up --role follow --advertise 192.0.2.2 --peer 192.0.2.1 --secret-file etcdduet.secret
+etcdduet up --role follow --advertise 192.0.2.2 --peer 192.0.2.1 --secret-file etcdduet.secret \
+  --publish 192.0.2.2:2379:2379 --publish 192.0.2.2:2380:2380
 
 # 어느 서버에서든
 etcdduet status
@@ -302,8 +313,8 @@ Rocky Linux 9.8 x86_64 KubeVirt VM 두 대에서 투표 멤버와 학습자를 �
   있던 노드)는 lead 에 쓰기가 없는 동안 응답하지 않을 수 있고, 그러면 누가 쓸 때까지
   로그를 채웁니다. 시험에서는 그대로 둔 15초 동안 약 25,000줄, 8.7 MB 였습니다
   ([e21](docs/scenarios.md#e21)). `up`, `rejoin`, `settle` 은
-  기다리는 동안 lead 에 작은 키 하나를 1초마다 써서 이것을 끝냅니다. `docker start`
-  로 직접 띄운 follow 는 이 도움을 받지 못하니 `etcdduet settle` 을 실행하십시오.
+  기다리는 동안 lead 에 작은 키 하나를 1초마다 써서 이것을 끝냅니다.
+  생성된 유닛은 시작 후 `etcdduet settle`을 실행합니다.
   Docker 에서는 도구가 컨테이너 로그를 50 MB 파일 세 개로 제한하기도 합니다.
 - `--to` 없는 `backup` 은 자료 볼륨 안에 쓰고 치우지 않습니다.
 - 노드의 설정(주소, 포트, 이미지)은 첫 `up` 에서 정해집니다.

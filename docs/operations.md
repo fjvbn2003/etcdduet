@@ -61,6 +61,15 @@ bin/etcdduet verify-backup snapshot.db
 bin/etcdduet verify-backup snapshot.db --restore-test
 ```
 
+On Docker the member's temporary start directory must stay absent.
+`backup --to` checks the running member's image ID and data mount, then
+copies the snapshot through a network-isolated, read-only container
+that never starts. The helper needs permission to create, inspect and
+remove containers. A cleanup failure blocks publication. Inspect any
+container with the `etcdduet.snapshot-reader=true` label by full ID.
+Keep its named volume or host directory. Podman reads directly from
+the running member. [Export and restore test](../test/results/quorum.md)
+
 An existing filename is refused unless you explicitly use `backup --to FILE --replace`. The copied file is published only after its SHA-256 trailer verifies. The basic check runs offline with Python alone. It detects a damaged copy. Anyone able to rewrite the snapshot can also change its embedded checksum.
 
 The optional drill uses the local etcd image (`--image`, no pull). It copies the snapshot into a networkless container, runs `etcdutl snapshot restore` into an anonymous volume and reads the restored backend's revision and key count with `etcdutl snapshot status`. Both scratch containers are removed with their anonymous storage. Reserve room for both the input copy and the restored database. After an abrupt host failure inspect containers labeled `etcdduet.restore-test=true`.
@@ -82,6 +91,48 @@ manager before continuing.
 Use `systemctl --user` for systemd-managed services. Coordinate restarts
 with the service manager so it cannot recreate a container while the CLI is
 working on it. Run `systemctl --user daemon-reload` after replacing a unit.
+
+## Upgrade direct containers
+
+A direct Docker or Podman member created before this change has no
+startup mount. Replacing the executable leaves the old container unchanged.
+Do this on a **healthy pair under maintenance**. During an incident
+isolate clients and refer to [manual recovery](recovery.md) instead.
+Never remove the only available member to work around a failed check.
+
+1. Freeze writes. Verify both identities, roles and the generation.
+   Compare a common revision with `verify --hash --wait 60`. Back up both
+   volumes, private configuration directories and a tested snapshot.
+   Preserve the old binary. Check that no supervisor will restart a member.
+2. Install the new CLI. On the learner run `down`, check the old ID
+   is absent, then `up`. Use the original runtime, user, `--conf` and
+   `--name`. Keep the same configuration and data. Do not initialize
+   a new node. Wait for `status` and `verify --hash --wait 60` to pass.
+3. Repeat on the lead only after the learner is healthy. Allow for service
+   interruption. Require both checks again. Review leases, watches and
+   client receipts before routing writes. Keep the backup until tested.
+4. If a step fails, leave traffic closed. Preserve both copies and logs.
+   Do not switch, promote or change roles during this procedure.
+
+A guarded start briefly creates `.member-start` under the private
+configuration directory. It must be absent otherwise. The container
+requires that exact read-only bind at `/run/etcdduet-start`. A direct
+runtime start should fail after a completed operation. Never create the
+source manually. Use a local runtime that can bind the configuration
+path. Do not put commas, double quotes or newlines in that path.
+
+A killed CLI, power loss or a runtime timeout can leave an outstanding
+operation or directory. Isolate clients and disable all independent
+restart paths first. Confirm no operation or runtime request is still
+active. Inspect both member IDs, actual mounts, processes and cluster
+generation. Only the owner may remove a confirmed abandoned, empty
+directory with `rmdir`. Stop if the path is a link, changed or nonempty.
+Repeat the checks before using `up`. A privileged administrator can bypass
+this protection. A stopped container is insufficient evidence of fencing.
+
+Quadlet uses its own pre-start check. For a managed pair use the
+[user service procedure](recovery.md#podman-user-services).
+[See measured outcomes](../test/results/startup.md).
 
 ## An interrupted manual switch
 
@@ -132,3 +183,29 @@ a host crash, inspect residual directories and any active helper containers.
 Remove only the abandoned directory after confirming its owner and that no
 comparison is using it. A comparison creates no retained backup. For a
 durable copy use [the backup drill](#drill-a-copied-backup).
+
+## Port settings
+
+New installations publish to `127.0.0.1` by default (2379, 2380).
+For replication across hosts, use the private IPs shown in the
+[quick start](../README.md#quick-start) with your own link addresses.
+An explicit `--publish` list replaces all default server mappings.
+A port mapping without the host IP can publish on every interface.
+
+Existing nodes retain their mappings. Passing different port settings to
+`up` stops the operation. During a healthy maintenance window freeze
+traffic, verify both copies and backups and save the private `state.json`.
+Work one node at a time, learner first. Stop the managing service or
+remove direct containers with `down`. Review and edit only `publish`
+in that file. Preserve its owner and permissions. Review `up --dry-run`
+or `quadlet --dry-run` and recreate using the same supervisor. For units,
+regenerate them and reload the user manager. Confirm peer connectivity
+and data before changing the other node.
+
+Inspect the runtime's `port` output, firewall and container network routes.
+Allow only intended clients and the peer. Loopback publication alone
+cannot isolate local users or containers sharing a bridge.
+[Docker before 28.0.0](https://docs.docker.com/engine/network/port-publishing/)
+also allowed access to localhost publications from the same L2 network.
+Check [Podman port settings](https://docs.podman.io/en/latest/markdown/podman-run.1.html)
+when using Podman.

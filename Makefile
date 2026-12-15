@@ -26,6 +26,8 @@ lint:
 
 unit:
 	python3 test/test_operations.py
+	python3 test/test_snapshot.py
+	python3 test/test_launch.py
 	python3 test/test_promotion.py
 	python3 test/test_verify.py
 	python3 test/test_sandbox.py

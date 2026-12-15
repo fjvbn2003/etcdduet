@@ -64,6 +64,9 @@ jobs:
       # Two etcd nodes as containers on the runner. The first `up` pulls the image.
       - name: Scenarios
         run: test/scenarios.sh
+      - name: Snapshot export and isolated restore on a host directory
+        if: matrix.runtime == 'docker'
+        run: RIG_DATA=host test/scenarios.sh e01
       - name: Quadlet handoff and restart
         if: matrix.runtime == 'podman'
         run: |

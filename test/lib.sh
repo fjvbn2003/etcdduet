@@ -61,6 +61,18 @@ rig_down() {
 }
 rig_clean() { rig_down; rm -f "$WORK/secret"; }
 
+# A test that needs an empty data store must reset the active backend.
+# Only use after stopping and removing the fixture container.
+reset_test_data() {
+  case "$1" in a|b) ;; *) return 2 ;; esac
+  if [ "${RIG_DATA:-}" = host ]; then
+    local data="$WORK/data-$1"
+    [ -d "$data" ] && [ ! -L "$data" ] && rm -rf "$data" && [ ! -e "$data" ]
+  else
+    "$CT" volume rm "$RIG-$1-data" >/dev/null
+  fi
+}
+
 # The peer port is published on 127.0.0.1 too (client port + 1) and given to the node as --peer-probe:
 # `guard` asks the peer's peer port from the host, and the host cannot reach the link network's addresses
 # where the runtime keeps its networks inside a virtual machine (Docker Desktop).
@@ -237,3 +249,15 @@ PASS=0; FAIL=0
 ok() { PASS=$((PASS+1)); echo "  ok    $*"; }
 bad() { FAIL=$((FAIL+1)); echo "  FAIL  $*"; }
 check() { local d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
+
+# An early return or a scenario with no checks must not silently pass.
+run_scenario() {
+  local before_pass=$PASS before_fail=$FAIL scenario_rc=0
+  "$1" || scenario_rc=$?
+  [ "$FAIL" = "$before_fail" ] || return 0
+  if [ "$scenario_rc" != 0 ]; then
+    bad "$1 returned $scenario_rc before completing"
+  elif [ "$PASS" = "$before_pass" ]; then
+    bad "$1 produced no checks"
+  fi
+}

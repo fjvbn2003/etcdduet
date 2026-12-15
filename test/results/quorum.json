@@ -1,0 +1,174 @@
+{
+  "schema": 1,
+  "sha256": {
+    "bin/etcdduet": "ee13053babc5d70a39559fc5f2e67b1d365727e6713087cd6a634ff4233723fa",
+    "test/probe.py": "d0c7c2b410198e5924f27f2e199b3c2331fa49e13caba03b165fc081c0f1ebd4",
+    "test/lib.sh": "5363f5bd5e620761c834a623549908d714e02c506894a0cf1c27788b46171c96",
+    "test/scenarios.sh": "a3bed9bfc5f47298f779c7b26c87d4d20cac8d1cf2c5c6bf712a2f6322ea67ba"
+  },
+  "observations": [
+    {
+      "os": "macOS 26.5.2",
+      "arch": "arm64",
+      "engine": "etcd 3.7.4",
+      "runtime": "docker",
+      "version": "29.7.2",
+      "started": "2026-12-15T03:53:53Z",
+      "image_id": "sha256:47d217be8ec4ca943954b5f4bf8029ee9bc0ffb05fbe2a44d579a1f640e03ed4",
+      "e01": {
+        "exported_keys": 20220,
+        "verified_revision": 429,
+        "hash": 3815638299
+      },
+      "e02": {
+        "members": [
+          "voter",
+          "voter"
+        ],
+        "acked_before_stop": 1615,
+        "successful_writes_after_stop": 0,
+        "serializable_read": true,
+        "linearizable_read": false
+      },
+      "e04": {
+        "members": [
+          "voter",
+          "learner"
+        ],
+        "cut_before_kill_seconds": 2,
+        "acked": 613,
+        "missing_on_learner": 289
+      },
+      "e05": {
+        "members": [
+          "voter",
+          "learner"
+        ],
+        "reconciled_client_receipts": 1893,
+        "missing_after_reconnect": 0
+      },
+      "e10": {
+        "matched_receipts": [
+          6190,
+          6383
+        ]
+      },
+      "e14": {
+        "mirror_had_lease": false,
+        "deleted_source_key_retained_after_restart": true
+      },
+      "checks": 164,
+      "seconds": 1111
+    },
+    {
+      "os": "Ubuntu 24.04.5",
+      "arch": "amd64",
+      "engine": "etcd 3.7.4",
+      "runtime": "docker",
+      "version": "29.1.3",
+      "started": "2026-12-15T05:04:48Z",
+      "image_id": "sha256:47d217be8ec4ca943954b5f4bf8029ee9bc0ffb05fbe2a44d579a1f640e03ed4",
+      "e01": {
+        "exported_keys": 20220,
+        "verified_revision": 429,
+        "hash": 47080505
+      },
+      "e02": {
+        "members": [
+          "voter",
+          "voter"
+        ],
+        "acked_before_stop": 525,
+        "successful_writes_after_stop": 0,
+        "serializable_read": true,
+        "linearizable_read": false
+      },
+      "e04": {
+        "members": [
+          "voter",
+          "learner"
+        ],
+        "cut_before_kill_seconds": 2,
+        "acked": 560,
+        "missing_on_learner": 262
+      },
+      "e05": {
+        "members": [
+          "voter",
+          "learner"
+        ],
+        "reconciled_client_receipts": 1668,
+        "missing_after_reconnect": 0
+      },
+      "e10": {
+        "matched_receipts": [
+          2181,
+          2244
+        ]
+      },
+      "e14": {
+        "mirror_had_lease": false,
+        "deleted_source_key_retained_after_restart": true
+      },
+      "checks": 164,
+      "seconds": 1429
+    },
+    {
+      "os": "Rocky Linux 9.8",
+      "arch": "amd64",
+      "engine": "etcd 3.7.4",
+      "runtime": "podman",
+      "version": "5.8.2",
+      "started": "2026-12-15T05:02:29Z",
+      "image_id": "sha256:f4ffa6a96403c4245617d1ce46b6530a2359e79fbbff85face0ae305f9a811dd",
+      "e01": {
+        "exported_keys": 20220,
+        "verified_revision": 429,
+        "hash": 505757329
+      },
+      "e02": {
+        "members": [
+          "voter",
+          "voter"
+        ],
+        "acked_before_stop": 3030,
+        "successful_writes_after_stop": 0,
+        "serializable_read": true,
+        "linearizable_read": false
+      },
+      "e04": {
+        "members": [
+          "voter",
+          "learner"
+        ],
+        "cut_before_kill_seconds": 2,
+        "acked": 839,
+        "missing_on_learner": 372
+      },
+      "e05": {
+        "members": [
+          "voter",
+          "learner"
+        ],
+        "reconciled_client_receipts": 2510,
+        "missing_after_reconnect": 0
+      },
+      "e10": {
+        "matched_receipts": [
+          10716,
+          10595
+        ]
+      },
+      "e14": {
+        "mirror_had_lease": false,
+        "deleted_source_key_retained_after_restart": true
+      },
+      "checks": 164,
+      "seconds": 1171
+    }
+  ],
+  "ubuntu_host_directory": {
+    "checked": 33,
+    "restored_revision": 429
+  }
+}

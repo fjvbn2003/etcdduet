@@ -56,7 +56,8 @@ both nodes are up: each node keeps what it needs in its own config directory.
 ## 2. Server 1: the lead
 
 ```sh
-etcdduet up --role lead --advertise 192.0.2.1 --peer 192.0.2.2 --secret-file etcdduet.secret
+etcdduet up --role lead --advertise 192.0.2.1 --peer 192.0.2.2 --secret-file etcdduet.secret \
+  --publish 192.0.2.1:2379:2379 --publish 192.0.2.1:2380:2380
 ```
 
 ```text
@@ -67,7 +68,7 @@ Options worth deciding now, because they are fixed at the first start:
 
 - `--data /srv/etcd` keeps the data in a host directory instead of the named
   volume `etcdduet-data`.
-- `--publish 192.0.2.1:2380:2380 --publish 2379:2379` binds the peer port to
+- `--publish 192.0.2.1:2380:2380 --publish 192.0.2.1:2379:2379` binds both ports to
   the address of the link between the servers only.
 - `--etcd-option auto-compaction-retention=1h` and other settings of etcd's
   configuration file. etcd does not compact by itself unless told to.
@@ -76,7 +77,8 @@ Options worth deciding now, because they are fixed at the first start:
 ## 3. Server 2: the follow
 
 ```sh
-etcdduet up --role follow --advertise 192.0.2.2 --peer 192.0.2.1 --secret-file etcdduet.secret
+etcdduet up --role follow --advertise 192.0.2.2 --peer 192.0.2.1 --secret-file etcdduet.secret \
+  --publish 192.0.2.2:2379:2379 --publish 192.0.2.2:2380:2380
 ```
 
 ```text

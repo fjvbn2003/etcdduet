@@ -53,7 +53,9 @@ It is one Python file (standard library only) that
 >   survive with their time to live started again.
 > - **An old lead that comes back believes it still leads.** `etcdduet up`
 >   and the systemd unit block it by default unless they can confirm
->   the peer's cluster. A bare `docker start` asks nobody and gives you two clusters.
+>   the peer's cluster. New direct containers also block accidental runtime starts.
+>   [Recreate older containers](docs/operations.md#upgrade-direct-containers)
+>   and independently fence the old host. [See the tests](test/results/startup.md).
 >
 > If any of this is not acceptable, you need a third machine.
 
@@ -81,9 +83,18 @@ Released under the [MIT No Attribution](LICENSE) license.
   Locks and leader keys do not survive that.
 - **Three members** is the right answer whenever a third machine exists.
 
+[Count missing acknowledgements](test/results/quorum.md) for a lost
+voter, a partition and a planned handoff. Check the [startup guard](test/results/startup.md)
+before moving an existing pair. An honest fencing record matters even
+when accidental restarts are blocked.
+
 ## Quick start
 
-On both servers: Podman or Docker (measured with Docker 29.7.2 only), Python
+Host ports default to `127.0.0.1`. To connect two hosts, replace the
+example addresses with the private link addresses of your servers.
+[Port settings and upgrades](docs/operations.md#port-settings)
+
+On both servers, install Podman or Docker, Python
 3.6+, and the image `gcr.io/etcd-development/etcd:v3.7.4`. Ports 2379 and
 2380 must be reachable from the other server. `openssl` is needed where you
 run `etcdduet secret`, nowhere else.
@@ -94,10 +105,12 @@ etcdduet secret --host 192.0.2.1 --host 192.0.2.2 --out etcdduet.secret
 # copy etcdduet.secret to both servers (mode 0600)
 
 # server 1
-etcdduet up --role lead --advertise 192.0.2.1 --peer 192.0.2.2 --secret-file etcdduet.secret
+etcdduet up --role lead --advertise 192.0.2.1 --peer 192.0.2.2 --secret-file etcdduet.secret \
+  --publish 192.0.2.1:2379:2379 --publish 192.0.2.1:2380:2380
 
 # server 2
-etcdduet up --role follow --advertise 192.0.2.2 --peer 192.0.2.1 --secret-file etcdduet.secret
+etcdduet up --role follow --advertise 192.0.2.2 --peer 192.0.2.1 --secret-file etcdduet.secret \
+  --publish 192.0.2.2:2379:2379 --publish 192.0.2.2:2380:2380
 
 # either server
 etcdduet status
@@ -317,9 +330,9 @@ The full list, with what would be needed to measure each item, is in
   to the lead, and then fills its log until someone does: about 25,000
   lines, 8.7 MB, in the 15 seconds the test let it run
   ([e21](docs/scenarios.md#e21)). `up`, `rejoin` and `settle` write one
-  small key per second on the lead while they wait, which ends it. A follow
-  started with a bare `docker start` gets no such help: run `etcdduet
-  settle`. With Docker the tool also limits the container's log to three
+  small key per second on the lead while they wait, which ends it. A generated
+  unit runs `etcdduet settle` after startup. With Docker the tool also limits
+  the container's log to three
   files of 50 MB.
 - `backup` without `--to` writes into the data volume and never cleans up.
 - A node's settings (addresses, ports, image) are fixed at its first `up`.

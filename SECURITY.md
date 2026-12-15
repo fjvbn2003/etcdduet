@@ -61,8 +61,8 @@ steps to reproduce.
 
 ## What it does not protect
 
-- **The two ports.** By default `up` publishes 2379 and 2380 on every address
-  of the host. Publish them only where they are needed
+- **The two ports.** New mappings publish 2379 and 2380 on loopback.
+  [Publish both on a private link](docs/operations.md#port-settings)
   (`--publish 192.0.2.1:2380:2380` binds the peer port to the address on the
   link between the two servers) and allow 2380 from the peer only, with your
   firewall. TLS with client certificates is the only thing in front of them

@@ -135,6 +135,13 @@ class ManualSwitch(unittest.TestCase):
         }), mock.patch("sys.stderr"):
             return self.cmd(self.args)
 
+    def test_refuse_unguarded_member_before_recording_intent(self):
+        self.node.check_switch_launch.side_effect = SystemExit(1)
+        with self.assertRaises(SystemExit):
+            self.run_switch([(self.me, self.peer)], [self.initial])
+        self.node.ctl.assert_not_called()
+        self.node.save.assert_not_called()
+
     def test_refuse_invalid_pair_before_recording_intent(self):
         for bad, members in [
             (dict(self.peer,member_id=11), self.initial),
@@ -281,11 +288,31 @@ class Preview(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertIn(b"--network none", p.stdout)
             self.assertNotIn(b"fixture", p.stdout)
+            self.assertIn(b"-p 127.0.0.1:2379:2379", p.stdout)
+            self.assertIn(b"-p 127.0.0.1:2380:2380", p.stdout)
+            ports = ["--publish", "192.0.2.1:2379:2379", "--publish", "192.0.2.1:2380:2380"]
+            explicit = subprocess.check_output(args + ports)
+            self.assertNotIn(b"-p 127.0.0.1:", explicit)
+            self.assertIn(b"-p 192.0.2.1:2380:2380", explicit)
+            self.assertIn(b"-p 192.0.2.1:2379:2379", explicit)
             self.assertTrue(saved.exists(), "a preview removed an existing directory")
             self.assertEqual(saved.read_text(), "unrelated content")
             self.assertEqual(list(config.iterdir()), [saved])
             self.assertEqual(config.stat().st_mode, previous_mode)
             self.assertFalse((root / "data").exists())
+
+    def test_existing_node_wont_ignore_changed_port_mappings(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d, "state.json")
+            current = dict(name="site", initialised=True, role="lead", data="data",
+                           publish=["2379:2379", "2380:2380"], image="fixture")
+            state.write_text(json.dumps(current))
+            cmd = [sys.executable, str(CLI), "up", "--name", "site", "--conf", d, "--dry-run",
+                   "--publish", "192.0.2.1:2379:2379", "--publish", "192.0.2.1:2380:2380"]
+            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn(b"saved port", p.stderr)
+            self.assertEqual(json.loads(state.read_text()), current)
 
     def test_existing_node_preview_does_not_save_a_less_restrictive_boot_policy(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -395,6 +422,7 @@ class DockerBindMount(unittest.TestCase):
         n = object.__new__(tool["Node"])
         n.name = "test"
         n.rt = runtime
+        n.conf = "/test"
         n.mnt = "/test/fixtures"
         n.st = dict(image="etcd", data=data, publish=[], network=[], host_user=user,
                     peer="node-a", client_port=2379)
@@ -411,6 +439,52 @@ class DockerBindMount(unittest.TestCase):
             self.assertEqual(cmd.count("--user"), 1)
             self.assertEqual(cmd[cmd.index("--user") + 1], "1010:1011")
             self.assertLess(cmd.index("--user"), cmd.index("etcd"))
+
+    def stopped_during_exec(self, cmd, status="exited", where="peer", fails=False, **kw):
+        n = self.node()
+        n._running = True
+        n.container = mock.Mock(return_value=status)
+        calls = []
+
+        def run(argv, **options):
+            calls.append(argv)
+            if argv[1] == "exec" or fails:
+                return subprocess.CompletedProcess(argv, 1, b"", b"member is not running")
+            return subprocess.CompletedProcess(argv, 0, b"{}", b"")
+
+        with mock.patch.object(subprocess, "run", run):
+            if fails:
+                with self.assertRaises(tool["EtcdError"]):
+                    n.ctl(where, *cmd, **kw)
+            else:
+                self.assertEqual(n.ctl(where, *cmd, **kw), {})
+        return calls
+
+    def test_removed_member_can_exit_during_peer_lookup_with_default_via(self):
+        for cmd in (("endpoint", "status"), ("get", "--consistency=s", "--", "gen"),
+                    ("member", "list"), ("endpoint", "hashkv", "--rev=2")):
+            with self.subTest(cmd=cmd):
+                first, second = self.stopped_during_exec(cmd, via=None)
+                self.assertEqual([first[1], second[1]], ["exec", "run"])
+                self.assertIn("ETCDCTL_ENDPOINTS=https://node-a:2379", second)
+                self.assertIn("1010:1011", second)
+                self.assertNotIn("/srv/test-data", " ".join(second))
+                self.assertEqual(first[first.index("etcdctl"):], second[second.index("etcdctl"):])
+
+    def test_peer_retry_is_bounded_and_requires_an_exited_local_member(self):
+        cmd = ("endpoint", "status")
+        for args in (dict(via="isolated"), dict(where="local"), dict(status=""),
+                     dict(status="paused"), dict(status="running"), dict(status="restarting")):
+            with self.subTest(args=args):
+                self.assertEqual(len(self.stopped_during_exec(cmd, fails=True, **args)), 1)
+        calls = self.stopped_during_exec(cmd, fails=True, via=None)
+        self.assertEqual([v[1] for v in calls], ["exec", "run"])
+
+    def test_peer_mutations_are_never_replayed_after_a_lost_reply(self):
+        for cmd in (("put", "x", "v"), ("member", "add", "a"), ("member", "remove", "abc"),
+                    ("member", "promote", "abc"), ("move-leader", "abc"), ("unknown",)):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(len(self.stopped_during_exec(cmd, fails=True)), 1)
 
     def test_previous_setups_keep_their_existing_identity(self):
         n = self.node()

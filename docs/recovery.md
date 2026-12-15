@@ -67,7 +67,8 @@ Existing leads fail closed on restart, even if a previous version saved
 first when both are off. The peer port can establish the original cluster
 identity before client requests work. A one-time `up --when-peer-unreachable
 start --peer-fenced RECORD` is for a confirmed authoritative lead with the
-peer isolated. It does not persist. A direct runtime start bypasses the guard.
+peer isolated. It does not persist. Direct runtime starts are unsupported.
+[Check startup protection and legacy containers](operations.md#upgrade-direct-containers).
 
 On the old lead, review `etcdduet rejoin` before `etcdduet rejoin --yes`.
 Keep the old generation and inspect `etcdduet salvage` before disposing of

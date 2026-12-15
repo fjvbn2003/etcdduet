@@ -49,6 +49,8 @@ VERSION = "0.1.0"
 DEFAULT_IMAGE = "gcr.io/etcd-development/etcd:v3.7.4"
 CONF = "/etc/etcdduet"              # where the node's settings and certificates are mounted
 DATA = "/etcd-data"                 # where the data volume is mounted; one directory per generation below it
+LAUNCH_LABEL = "io.github.fjvbn2003.etcdduet.member-launch"
+LAUNCH_DEST = "/run/etcdduet-start"
 CPORT, PPORT = 2379, 2380           # etcd's ports inside the container
 KEYS = "__etcdduet__/"              # the keys this tool writes into the key space
 KEY_GEN = KEYS + "gen"              # which generation this cluster is, and which node leads it
@@ -299,6 +301,8 @@ class Node:
         if isolated:
             cmd += ["--network", "none"]
         else:
+            cmd += ["--mount", "type=bind,src=%s,dst=%s,ro" % (self.launch_source(), LAUNCH_DEST),
+                    "--label", LAUNCH_LABEL + "=" + self.launch_label()]
             for n in self.st.get("network") or []:
                 cmd += ["--network", n]
             for p in self.st["publish"]:
@@ -339,17 +343,25 @@ class Node:
         """
         timeout = kw.get("timeout", 8)
         text = kw.get("text", False)
-        cmd = self.ctl_argv(where, ([] if text else ["-w", "json"]) + list(argv), timeout, kw.get("via"))
+        request = ([] if text else ["-w", "json"]) + list(argv)
         label = "this node" if where == "local" else "peer %s" % self.st["peer"]
-        try:
-            p = subprocess.run(cmd, input=kw.get("stdin"), stdin=None if "stdin" in kw else subprocess.DEVNULL,
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout + kw.get("grace", 20))
-        except subprocess.TimeoutExpired:
-            raise EtcdError(label, "no answer within %d s" % (timeout + kw.get("grace", 20)))
-        if p.returncode != 0:
-            if cmd[1] == "exec" and "via" not in kw and where == "peer" and self.container() != "running":
-                self.forget()       # this node's container stopped under us (a removed member exits): ask from outside
-                return self.ctl(where, *argv, **kw)
+        for attempt in range(2):
+            cmd = self.ctl_argv(where, request, timeout, kw.get("via"))
+            try:
+                p = subprocess.run(cmd, input=kw.get("stdin"), stdin=None if "stdin" in kw else subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout + kw.get("grace", 20))
+            except subprocess.TimeoutExpired:
+                raise EtcdError(label, "no answer within %d s" % (timeout + kw.get("grace", 20)))
+            if p.returncode == 0:
+                break
+            # A removed member can exit between inspect and exec during rejoin.
+            # Only retry a peer read. A lost mutation reply is ambiguous.
+            read = (argv[:1] == ("get",) or argv[:2] in
+                    (("endpoint", "status"), ("endpoint", "hashkv"), ("member", "list")))
+            if (attempt == 0 and read and where == "peer" and kw.get("via") is None
+                    and cmd[1] == "exec" and self.container() in ("exited", "stopped", "dead")):
+                self._running = False
+                continue
             raise EtcdError(label, why(p))
         out = p.stdout.decode("utf-8", "replace")
         if text:
@@ -412,12 +424,85 @@ class Node:
         stop_container(self.rt, name or self.name, 30, remove=remove, expected_id=expected_id)
         self.forget()
 
-    def start(self):
-        """Start the node's container, creating it when it does not exist."""
-        if self.container():
-            p = self.run("start", self.name)
+    def launch_source(self):
+        directory = os.path.realpath(self.conf)
+        if any(sep in directory for sep in (",", '"', "\r", "\n")):
+            die("the configuration path cannot be represented as a bind mount", 1)
+        return os.path.join(directory, ".member-start")
+
+    def launch_label(self):
+        # Promote can deliberately change the generation of the same container.
+        fields = (self.launch_source(), self.name, self.st["data"])
+        return "v1-" + hashlib.sha256(json.dumps(fields).encode("utf-8")).hexdigest()
+
+    def check_launch(self, process):
+        """Refuse legacy, replaced or unguarded containers before changing membership or starting."""
+        source = self.launch_source()
+        if os.path.lexists(source):
+            die("the start directory already exists. Isolate clients and inspect the private configuration.", 1)
+        if process is None:
+            return
+        template = '{{.Id}}|{{.State.Status}}|{{index .Config.Labels "%s"}}|{{json .Mounts}}' % LAUNCH_LABEL
+        try:
+            p = self.run("container", "inspect", "--format", template, process[0], timeout=30)
+            text = p.stdout.decode()
+            cid, status, label, raw = text.rstrip("\n").split("|", 3)
+            mounts = [m for m in json.loads(raw) if m["Destination"] == LAUNCH_DEST]
+            if (not p.returncode and len(text.splitlines()) == 1 and [cid, status] == process[:2]
+                    and label == self.launch_label() and len(mounts) == 1 and mounts[0]["Type"] == "bind"
+                    and mounts[0]["Source"] == source and mounts[0]["RW"] is False):
+                return
+        except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError, RecursionError):
+            pass
+        die("cannot confirm the member's startup mount and identity. Inspect logs and generation, preserve "
+            "the data and review the upgrade procedure before recreating a legacy container.", 1)
+
+    def check_switch_launch(self):
+        process = recovery_process(self)
+        if not process or process[1] != "running" or process[4] != "no":
+            die("cannot confirm a running member with automatic restarts disabled", 1)
+        if process[3] == "true":
+            if self.rt != "podman":
+                die("switch requires a directly managed member or a generated Quadlet", 1)
+            self.check_launch(None)
+            unit_owner(self, process)
         else:
-            p = subprocess.run(self.run_cmd(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.check_launch(process)
+
+    @contextlib.contextmanager
+    def launch(self):
+        """The runtime requires this empty bind source on every start, unlike a -v source.
+
+        Keep the directory outside the configuration mounted in the member. This catches
+        accidental starts, not a host administrator or a hard crash during launch.
+        """
+        path = self.launch_source()
+        try:
+            os.mkdir(path, 0o700)
+            before = os.lstat(path)
+        except OSError:
+            die("cannot create the start directory. Isolate clients and inspect the private configuration.", 1)
+        try:
+            yield
+        except (OSError, subprocess.TimeoutExpired):
+            die("cannot confirm startup. Keep clients isolated and check the runtime and generation.", 1)
+        finally:
+            try:
+                if not os.path.samestat(before, os.lstat(path)):
+                    raise OSError("start directory replaced")
+                os.rmdir(path)
+            except OSError:
+                die("cannot disarm member startup. Isolate this host and inspect the start directory.", 1)
+
+    def start(self):
+        """Start the inspected member by ID or create it when there is no container."""
+        process = recovery_process(self)
+        if process and (process[1] not in ("exited", "stopped", "created") or process[3:] != ["false", "no"]):
+            die("the member is not safely stopped. Inspect the runtime and its supervisor.", 1)
+        self.check_launch(process)
+        argv = ["start", process[0]] if process else self.run_cmd()[1:]
+        with self.launch():
+            p = self.run(*argv, timeout=300)
         self.forget()
         if p.returncode != 0:
             die("could not start the container: %s" % why(p), 1)
@@ -697,7 +782,8 @@ def setup(args):
     node.st = {"version": 1, "name": node.name, "role": args.role, "advertise": args.advertise, "peer": args.peer,
                "client_port": args.client_port, "peer_port": args.peer_port, "image": args.image, "data": args.data or "etcdduet-data",
                "network": args.network or [], "peer_probe": args.peer_probe or "",
-               "publish": args.publish or ["%d:%d" % (args.client_port, CPORT), "%d:%d" % (args.peer_port, PPORT)],
+               "publish": args.publish or ["127.0.0.1:%d:%d" % (args.client_port, CPORT),
+                                           "127.0.0.1:%d:%d" % (args.peer_port, PPORT)],
                "etcd_options": opts, "cluster": b["cluster"], "gen": 0, "dir": "", "dirs": [], "initialised": False,
                "had_follower": False, "when_peer_unreachable": args.when_peer_unreachable or "refuse"}
     if args.host_user:
@@ -872,6 +958,8 @@ def cmd_up(args):
     node = setup(args) if first else probe
     st = node.st
     if not first:
+        if args.publish is not None and args.publish != st.get("publish"):
+            die("options differ from saved port mappings. Inspect state.json and review the maintenance procedure", 1)
         if args.host_user and st.get("host_user") != "%d:%d" % (os.geteuid(), os.getegid()):
             die("--host-user may only be chosen on first setup. Inspect data ownership before migration.", 1)
         given = [o for o in ("role", "peer", "advertise", "secret_file", "data", "network", "publish", "etcd_option", "peer_probe") if getattr(args, o)]
@@ -1658,6 +1746,7 @@ def cmd_switch(args):
         switch_pair(node, me, peer)
     except EtcdError as e:
         die(str(e), 1)
+    node.check_switch_launch()
     leader_w = "local" if me["is_leader"] else "peer"
     rec = gen_record(node, leader_w)
     # a switch to this node that stopped half way has already written its generation
@@ -1918,6 +2007,7 @@ def recovery_view(node, args):
         unit = unit_owner(node, process)
     elif process and process[3:] != ["false", "no"]:
         die("automatic removal or restart enabled. Use --quadlet only for a running managed learner.", 1)
+    node.check_launch(None if unit else process)
     if args.from_db:
         if process and process[1] not in ("exited", "stopped"):
             die("--from-db requires a stopped learner. Inspect the live copy first.", 1)
@@ -2006,15 +2096,15 @@ def cmd_promote(args):
             die("another container appeared after the unit stopped. No new cluster started.", 1)
     elif not stopped or stopped[0] != view["process"][0] or stopped[1] not in ("exited", "stopped"):
         die("the original learner is no longer safely stopped. No new cluster started.", 1)
+    node.check_launch(stopped)
     old = st["dir"]
     st.update(gen=gen, dir=d, dirs=st["dirs"] + [d], role="lead", had_follower=True)
     node.write_config(d, [node.member()], gen, token=token)
     node.save()
     # Never start a replacement that appeared under this name during restore.
-    if stopped:
-        launched = node.run("start", stopped[0], timeout=120)
-    else:
-        launched = node.run(*node.run_cmd()[1:], timeout=180)
+    argv = ["start", stopped[0]] if stopped else node.run_cmd()[1:]
+    with node.launch():
+        launched = node.run(*argv, timeout=120 if stopped else 180)
     node.forget()
     if launched.returncode:
         die("could not start the prepared lead. Keep clients isolated and check the runtime and generation.", 1)
@@ -2026,9 +2116,9 @@ def cmd_promote(args):
         % ((time.monotonic() - t0) * 1000, gen, f["cluster_id"], how))
     say("%d keys as of revision %d; the revision is now %d. The copy this node had as a learner is kept in %s."
         % (info.get("totalKey", 0), info.get("revision", 0), facts(node, "local")["revision"], old))
-    say("The old lead still believes it leads. If it comes back alone it will accept writes as a second cluster:")
-    say("`etcdduet up` and the unit's `etcdduet guard` refuse to start it while they can reach this node, a bare")
-    say("`%s start` does not ask. When it is back, run `etcdduet rejoin` there." % node.rt)
+    say("Keep the previous lead fenced. Its data can still form another writable cluster.")
+    say("Never restart it directly. Restore peer access under isolation, inspect the generations and run")
+    say("`etcdduet rejoin` there after preserving any writes found only on the old lead.")
     return 0
 
 
@@ -2211,14 +2301,66 @@ def cmd_verify_backup(args):
     return 0
 
 
+@contextlib.contextmanager
+def snapshot_source(node):
+    """Read the snapshot without recreating the member launch directory."""
+    if node.rt != "docker":
+        yield node.name
+        return
+
+    # Docker can try to re-mount every bind for "cp". The start gate is
+    # absent by design. Give an unstarted reader just the checked data
+    # volume, never the configuration, the keys or the launch mount.
+    fmt = "{{.Image}}|{{.State.Status}}|{{json .Mounts}}"
+    p = node.run("container", "inspect", "--format", fmt, node.name, timeout=30)
+    try:
+        image, status, raw = p.stdout.decode().strip().split("|", 2)
+        if p.returncode or status != "running" or not re.fullmatch(r"sha256:[a-f0-9]{64}", image):
+            raise ValueError
+        mounts = [m for m in json.loads(raw) if m["Destination"] == DATA]
+        if len(mounts) != 1:
+            raise ValueError
+        data = node.st["data"]
+        mount = mounts[0]
+        if data.startswith("/"):
+            data = os.path.realpath(data)
+            if mount["Type"] != "bind" or mount["Source"] != data:
+                raise ValueError
+        elif mount["Type"] != "volume" or mount["Name"] != data or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", data):
+            raise ValueError
+        if ":" in data:
+            raise ValueError
+    except (KeyError, AttributeError, TypeError, ValueError, RecursionError):
+        raise ValueError("cannot confirm the running member's image and snapshot volume") from None
+
+    p = node.run("create", "--network=none", "--pull=never", "--read-only", "--cap-drop=ALL",
+                 "--label", "etcdduet.snapshot-reader=true", "-v", data + ":" + DATA + ":ro",
+                 "--entrypoint", "etcdutl", image, "version", timeout=90)
+    reader = p.stdout.decode().strip()
+    if p.returncode or not re.fullmatch(r"[0-9a-f]{64}", reader):
+        raise ValueError("cannot create an isolated snapshot reader. Inspect containers labelled etcdduet.snapshot-reader")
+    try:
+        yield reader
+    finally:
+        try:
+            p = node.run("rm", "-v", reader, timeout=60)
+            if p.returncode:
+                raise ValueError(why(p))
+        except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+            raise ValueError("remove stopped snapshot reader %s: %s" % (reader, e)) from e
+
+
 def publish_backup(node, inside, dest, replace):
     """Stage under a private directory on the target filesystem before publication."""
     parent = os.path.dirname(dest)
     with tempfile.TemporaryDirectory(dir=parent, prefix=".etcdduet-") as stage:
         tmp = os.path.join(stage, "snapshot.db")
-        p = node.run("cp", "%s:%s" % (node.name, inside), tmp, timeout=3600)
-        if p.returncode:
-            raise ValueError("snapshot copy failed: %s" % why(p))
+        with snapshot_source(node) as source:
+            p = node.run("cp", "%s:%s" % (source, inside), tmp, timeout=3600)
+            if p.returncode:
+                raise ValueError("snapshot copy failed: %s" % why(p))
+        if not stat.S_ISREG(os.lstat(tmp).st_mode):
+            raise ValueError("expected a regular snapshot file")
         os.chmod(tmp, 0o600)
         snapshot_checksum(tmp)
         with open(tmp, "rb") as f:
@@ -2497,7 +2639,7 @@ def main():
     p.add_argument("--client-port", type=int, default=CPORT, help="port of both nodes for clients (default 2379)")
     p.add_argument("--peer-port", type=int, default=PPORT, help="port of both nodes for each other (default 2380)")
     p.add_argument("--network", action="append", help="container network, repeatable")
-    p.add_argument("--publish", action="append", help="port mapping, repeatable (default: CLIENT-PORT:2379 and PEER-PORT:2380)")
+    p.add_argument("--publish", action="append", help="first start only. Default: client and peer ports on 127.0.0.1. Repeat for both private mappings.")
     p.add_argument("--peer-probe", help="first start only: HOST:PORT at which this host reaches the peer's peer port, when that is "
                                         "not PEER:PEER-PORT (NAT, container networks); `guard` asks it")
     p.add_argument("--etcd-option", action="append", help="one more etcd setting as NAME=VALUE, repeatable (configuration file names)")

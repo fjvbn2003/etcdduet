@@ -2,15 +2,15 @@
 
 [Raw observations and full CLI SHA-256](manual-recovery.json) · [Recovery steps](../../docs/recovery.md) · [한국어 복구 절차](../../docs/recovery.ko.md)
 
-Two independent trials on 2026-12-14 UTC. Two Rocky Linux 9.8 guests
+Two independent trials on 2026-12-15 UTC. Two Rocky Linux 9.8 guests
 on different KubeVirt workers, SELinux enforcing, rootless Podman 5.8.2,
 WireGuard between the guests. Three isolated pairs shared those two
 hosts. No supervisor was configured to restart the containers.
 
 | Run | CLI SHA-256 prefix | Delay before first probe | Confirm to write | Rejoin | A values | B values |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| 1 | `fa61374a7bdb` | 189 s | 26.80 s | 3.76 s | 3 / 3 | 3 / 3 |
-| 2 | `aa6cd9aeb11a` | 71 s | 27.33 s | 10.53 s | 3 / 3 | 3 / 3 |
+| 1 | `ee13053babc5` | 66 s | 26.98 s | 12.78 s | 3 / 3 | 3 / 3 |
+| 2 | `ee13053babc5` | 64 s | 26.80 s | 10.78 s | 3 / 3 | 3 / 3 |
 
 1. Write `v1` to A. Confirm both copies are healthy and match. A plan
    on B must fail while A still answers.
@@ -34,8 +34,7 @@ We checked `endpoint status` and serializable reads of the `event-`
 prefix, then ran both `verify` and `verify --hash` in each direction
 on the healthy pair. The manual recovery used the running learner and
 the default revision bump. Old watches, sessions and cluster identities
-must be treated as stale. Run 1 used the build before the Podman 4.9
-empty restart-policy compatibility fix. Run 2 used the fixed build.
+must be treated as stale. We used the same executable for both trials.
 
 In a [separate exercise](replication-lag.json), we interrupted only
 replication on TCP 2380. Both client endpoints answered on 2379. A read
@@ -45,9 +44,8 @@ comparison revision. After reconnecting, both verified at revision 4.
 The preflight avoided comparing only the older common prefix.
 
 Rejoin timing starts after boot and private networking. It ends before
-the final two-sided health and data checks. The first trial required a
-second guest start to restore bridge connectivity. These are two samples
-with one already replicated write before failure and no in-flight
+the final two-sided health and data checks. These are two samples with
+one already replicated write before failure and no in-flight
 client traffic. They establish neither zero loss nor a recovery objective.
 
 ## 한국어

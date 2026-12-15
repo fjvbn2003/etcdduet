@@ -3,6 +3,9 @@
 > **Historical test output.** Command lines and boot settings in these logs
 > refer to the versions listed below. Use the current [recovery guide](recovery.md)
 > for fencing, confirmation, restarts and rejoining.
+> The [current startup tests](../test/results/startup.md) supersede
+> the direct runtime starts and older promotion commands in e02, e04,
+> e08, e09, e10 and e21. Never replay the historical commands on live data.
 
 Everything etcdduet's documentation claims about behaviour comes from the
 scenarios on this page. Each one is a function in
@@ -611,8 +614,9 @@ ok    the follow still has its 1000 keys
 - An old lead is refused when the promoted node can be asked, and also when
   nothing can be asked (the default). `--when-peer-unreachable start` lets
   it start and says what that risks.
-- **A bare `docker start` asks nobody.** The old lead came up next to the
-  new one and accepted a write. This is the case the tool cannot cover.
+- In this earlier run a direct Docker start allowed the old lead to accept
+  a write alongside the new one. Current e09 also checks that direct
+  startup of a newly provisioned container is blocked.
 - A lead whose data volume was emptied does not come up as a new, empty
   cluster: etcd exits because it cannot fetch the cluster from its peers.
 

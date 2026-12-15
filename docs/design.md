@@ -135,8 +135,7 @@ So wherever etcdduet waits for a follow to answer (`up`, `rejoin`, `settle`)
 it writes the key `__etcdduet__/join` on the lead once a second until the
 follow answers. The key stays; it is as harmless as the marker of `status`.
 A follow started without the tool gets no such write: the Quadlet unit
-therefore runs `etcdduet settle` after every start, and after a bare `docker
-start` it is the command to run. With Docker (log drivers `json-file` and
+therefore runs `etcdduet settle` after every start. With Docker (log drivers `json-file` and
 `local`) the tool also creates the containers with a log limit of three
 files of 50 MB, so that no etcd message, this one or another, can fill the
 disk. With Podman no limit is set; that combination was not measured.
@@ -201,21 +200,29 @@ the tool makes itself, from the host, instead of through `etcdctl`: it needs
 the peer's port 2380 to be reachable from the host (`--peer-probe HOST:PORT`
 names another address for it).
 
-What guard does **not** cover:
+For directly managed members, `up` also protects against an accidental
+runtime start. During launch only, a private empty directory is available
+as the source of a mandatory read-only `--mount`. The CLI checks the
+label (configuration location, member name and data location), actual
+mount, exact container ID, state and restart settings before reuse.
+The label must survive a legitimate generation change after a switch.
+It cannot authenticate an administrator. Isolated helpers do not serve
+clients. Generated user units use a separate pre-start check.
+[Upgrade and interrupted startup](operations.md#upgrade-direct-containers).
 
-- **A bare `docker start` or `podman start`** of the old lead's container
-  asks nobody. Scenario e09 does it: the old lead comes up and accepts writes
-  next to the new one. `status` then says TWO CLUSTERS, and `rejoin` on the
-  node whose side you give up repairs it; what that side alone held is still
-  in its old directory.
+Limits of the check
+
+- An older unconverted container, a copied volume, an altered service,
+  a privileged administrator or an interrupted launch can defeat this
+  protection. Keep the former lead independently isolated.
 - **Unreachable is not dead.** Older persistent startup exceptions are
   ignored. Only an explicit `up --when-peer-unreachable start --peer-fenced RECORD`
   can allow a single isolated start of a verified existing lead. The record
   does not implement fencing. Never include this exception in a service.
 - **Loss of fencing.** If a running former voter continues serving clients,
   both copies can diverge. Scenario e08 tests refusal of blind promotion
-  before deliberately starting the old voter outside the CLI to exercise
-  split-brain diagnostics. Stop and independently isolate the old writer
+  before deliberately making a false fencing statement on a test pair.
+  Both sides can then accept writes. Stop and independently isolate the old writer
   before confirming recovery.
 
 ## Why the lead is started twice the first time

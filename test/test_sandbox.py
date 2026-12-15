@@ -58,6 +58,61 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
         return directory
 
+    def test_reset_empties_the_selected_backend_only(self):
+        for mode in ("host", "volume"):
+            with self.subTest(mode=mode):
+                p = self.call("bash", "-euc", """
+. test/lib.sh
+mkdir "$WORK/data-a" "$WORK/data-b"
+touch "$WORK/data-b/stale"
+if reset_test_data '../b'; then exit 3; fi
+test -f "$WORK/data-b/stale"
+reset_test_data b
+test -d "$WORK/data-a"
+if [ "$RIG_DATA" = host ]; then
+    test ! -e "$WORK/data-b"
+    ! grep -q 'volume rm' "$LOG"
+else
+    test -f "$WORK/data-b/stale"
+    grep -Fx "volume rm $RIG-b-data" "$LOG"
+fi
+""", RIG_DATA=mode)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(self.sentinel.read_text(), "untouched")
+                self.log.write_text("")
+
+    def test_failed_volume_reset_is_not_an_empty_node(self):
+        p = self.call("bash", "-uc", """
+. test/lib.sh
+reject() { return 9; }
+CT=reject
+reset_test_data a
+""", RIG_DATA="volume")
+        self.assertEqual(p.returncode, 9, p.stderr)
+
+    def test_scenario_selection_is_checked_before_allocating_a_sandbox(self):
+        lib = self.root / "test/lib.sh"
+        lib.write_text("exit 78\n")
+        for name in ("", "e99", "e01 e02", "*", "true", "node_up"):
+            result = self.call("bash", "test/scenarios.sh", "e01", name)
+            self.assertEqual(result.returncode, 2, (name, result.stderr))
+            self.assertIn("unknown scenario", result.stderr)
+        self.assertEqual(self.call("bash", "test/scenarios.sh", "e01").returncode, 78)
+        self.assertEqual(self.log.read_text(), "")
+
+    def test_incomplete_scenarios_are_counted_as_failures(self):
+        result = self.call("bash", "-uc", """
+. test/lib.sh
+no_checks() { return 0; }
+partial() { ok "one"; return 1; }
+failing() { bad "failure"; return 1; }
+run_scenario no_checks
+run_scenario partial
+run_scenario failing
+[ "$FAIL" = 3 ] && [ "$PASS" = 1 ]
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_plain_make_clean_never_sweeps_the_checkout_or_host(self):
         result = self.call("make", "clean")
         self.assertEqual(result.returncode, 0, result.stderr)

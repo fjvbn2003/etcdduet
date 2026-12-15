@@ -12,6 +12,7 @@ import argparse
 import base64
 import http.client
 import json
+import math
 import os
 import ssl
 import statistics
@@ -111,8 +112,16 @@ def list_keys(api, prefix, serializable=True):
     """All keys under a prefix as {key: mod_revision}, read in pages."""
     out, start, end = {}, prefix.encode(), prefix_end(prefix)
     while True:
-        st, j = api.call("/v3/kv/range", {"key": b64(start), "range_end": b64(end), "serializable": serializable,
-                                          "keys_only": True, "limit": "5000"}, timeout=30)
+        request = {"key": b64(start), "range_end": b64(end), "serializable": serializable,
+                   "keys_only": True, "limit": "5000"}
+        # A learner can be one auth entry behind its lead after reconnect.
+        # Keep this read on the same node with the same credentials.
+        for delay in (0, 0.05, 0.1, 0.2, 0.4, 0.8):
+            if delay:
+                time.sleep(delay)
+            st, j = api.call("/v3/kv/range", request, timeout=30)
+            if st != 401 or j != "etcdserver: invalid auth token":
+                break
         if st != 200:
             return None, j
         for kv in j.get("kvs") or []:
@@ -185,6 +194,21 @@ def cmd_ping(a):
     return 0 if st else 1
 
 
+def read_receipts(path, prefix):
+    rows = []
+    with open(path) as f:
+        for index, line in enumerate(f):
+            key, revision, written = line.split()
+            revision, written = int(revision), float(written)
+            if (key != prefix + str(index) or revision <= (rows[-1][1] if rows else 0)
+                    or not math.isfinite(written) or written < 0):
+                raise ValueError("invalid receipt for acknowledged write %d" % index)
+            rows.append((key, revision, written))
+    if not rows:
+        raise ValueError("no acknowledged writes")
+    return rows
+
+
 def cmd_present(a):
     """Which of the acknowledged writes in ACKFILE does NODE hold (read from its own copy)?"""
     api = Api(a.node, 10)
@@ -194,7 +218,12 @@ def cmd_present(a):
     have, err = list_keys(api, a.prefix)
     if have is None:
         sys.exit("probe present: %s" % err)
-    acked = [ln.split() for ln in open(a.ackfile) if ln.strip()]
+    try:
+        acked = read_receipts(a.ackfile, a.prefix)
+    except (ValueError, OSError) as e:
+        sys.exit("probe present: %s" % e)
+    if any(k in have and have[k] != revision for k, revision, _ in acked):
+        sys.exit("probe present: an acknowledged key has a different revision")
     missing = [k for k, _, _ in acked if k not in have]
     last_present = max([float(t) for k, _, t in acked if k in have] or [0])
     first_missing = min([float(t) for k, _, t in acked if k not in have] or [0])
