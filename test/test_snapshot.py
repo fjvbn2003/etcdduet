@@ -183,5 +183,70 @@ class ReadReceipt(unittest.TestCase):
             self.assertEqual(api.call.call_count, count)
 
 
+class FirstLearnerRead(unittest.TestCase):
+    def setUp(self):
+        self.args = SimpleNamespace(
+            node="b", what="get", key="__etcdduet__/gen", cert="client", timeout=3, conf=None,
+            serializable=True, token_from="a", user=None, password=None, token_file=None,
+            wait_for_token=True, value="v",
+        )
+        self.api, self.lead = mock.Mock(), mock.Mock()
+        self.api.login.return_value = (200, {"token": "must-not-be-displayed"})
+
+    def run_probe(self):
+        with mock.patch.object(probe, "Api", side_effect=[self.api, self.lead]), \
+                mock.patch.object(probe.time, "sleep") as pause, \
+                mock.patch("builtins.print") as output, self.assertRaises(SystemExit) as end:
+            probe.cmd_try(self.args)
+        self.assertNotIn("must-not-be-displayed", str(output.call_args_list))
+        return end.exception.code, pause.call_count, output
+
+    def test_first_serializable_read_can_lag_one_auth_entry(self):
+        self.api.call.side_effect = [
+            (401, "etcdserver: invalid auth token"),
+            (200, {"header": {"revision": "6"}, "kvs": [
+                {"value": probe.b64('{"gen":1}'), "mod_revision": "4"}
+            ]}),
+        ]
+        code, pauses, output = self.run_probe()
+        self.assertEqual((code, pauses), (0, 1))
+        self.api.login.assert_called_once_with(via=self.lead)
+        self.api.login_any.assert_not_called()
+        self.lead.call.assert_not_called()
+        self.assertIn('"gen"', str(output.call_args))
+        request = mock.call("/v3/kv/range", {"key": probe.b64(self.args.key), "serializable": True})
+        self.assertEqual(self.api.call.call_args_list, [request, request])
+
+    def test_first_read_does_not_retry_other_errors_or_hide_persistent_rejection(self):
+        for status, message, count in (
+            (401, "etcdserver: invalid auth token", 6),
+            (401, "unrelated", 1),
+            (403, "permission denied", 1),
+            (0, "timeout", 1),
+        ):
+            self.api.reset_mock()
+            self.api.call.return_value = (status, message)
+            code, pauses, _ = self.run_probe()
+            self.assertEqual((code, pauses, self.api.call.call_count), (1, count - 1, count))
+            self.api.login.assert_called_once_with(via=self.lead)
+
+    def test_normal_probe_is_one_shot_even_on_401(self):
+        self.args.wait_for_token = False
+        self.api.call.return_value = (401, "etcdserver: invalid auth token")
+        code, pauses, _ = self.run_probe()
+        self.assertEqual((code, pauses, self.api.call.call_count), (1, 0, 1))
+
+    def test_reject_wait_for_mutations_saved_credentials_or_a_local_login(self):
+        for update in ({"what": "put"}, {"what": "grant"}, {"token_file": "old"}, {"user": "app"},
+                       {"serializable": False}, {"token_from": "b"}, {"token_from": None}):
+            original = self.args
+            self.args = SimpleNamespace(**dict(vars(original), **update))
+            with self.subTest(update=update), mock.patch.object(probe, "Api") as constructor, \
+                    self.assertRaisesRegex(SystemExit, "wait-for-token"):
+                probe.cmd_try(self.args)
+            constructor.assert_not_called()
+            self.args = original
+
+
 if __name__ == "__main__":
     unittest.main()

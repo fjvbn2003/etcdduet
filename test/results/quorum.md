@@ -15,9 +15,9 @@ not use the counts as a loss rate or a promised recovery time.
 
 | Host | Runtime | e02 before / after voter stop | e04 missing / acknowledged | e05 receipts checked | e10 A to B / B to A |
 | --- | --- | ---: | ---: | ---: | ---: |
-| macOS 26.5.2 | Docker 29.7.2 | 1,615 / 0 | 289 / 613 | 1,893 | 6,190 / 6,383 |
-| Ubuntu 24.04.5 | Docker 29.1.3 | 525 / 0 | 262 / 560 | 1,668 | 2,181 / 2,244 |
-| Rocky Linux 9.8 | Podman 5.8.2 | 3,030 / 0 | 372 / 839 | 2,510 | 10,716 / 10,595 |
+| macOS 26.5.2 | Docker 29.7.2 | 1,680 / 0 | 323 / 641 | 1,677 | 6,496 / 7,190 |
+| Ubuntu 24.04.5 | Docker 29.1.3 | 2,612 / 0 | 385 / 852 | 2,538 | 10,058 / 10,193 |
+| Rocky Linux 9.8 | Podman 5.8.2 | 434 / 0 | 228 / 487 | 1,390 | 1,393 / 1,518 |
 
 - **e02** stopped one of two voters. The survivor could serve serializable
   reads. A linearizable read failed and no subsequent client write succeeded.
@@ -56,6 +56,14 @@ read-only. It uses the member's immutable image ID. The reader never
 starts. Podman uses the member directly. Both modes stage the copy and
 verify its checksum before publishing. See [Docker copy semantics](https://docs.docker.com/reference/cli/docker/container/cp/).
 
+A learner can be behind the lead when a freshly issued simple token
+first reaches it. In e01 we observed an initial rejection with HTTP 401.
+For this serializable read the test makes at most five additional attempts
+on that same learner with that same token, and requires the generation
+value in the response. Other errors fail immediately. The test never
+replays writes or requests a different token to pass this check. See
+[etcd authentication design](https://etcd.io/docs/v3.6/learning/design-auth-v3/).
+
 In e01 we exported a live learner snapshot of 20,220 keys to a new file
 and restored it in isolation at the same revision, 429. An additional
 Ubuntu run repeated e01 with host directories. The restore only shows
@@ -87,6 +95,11 @@ RIG_DATA=host test/scenarios.sh e01
 중지된 동안 원본에서 지운 키도 대상에 남았습니다. 투표 서버 한 대가 사라져도
 쓰기를 계속 받으면서 매번 두 번째 사본까지 보장해야 한다면 이 구성을
 선택하지 마세요. 자동 승격은 없습니다.
+
+주 서버가 발급한 토큰을 복제본에서 바로 썼을 때 HTTP 401이 발생한 적이
+있습니다. e01은 같은 토큰으로 같은 복제본의 세대 정보를 다시 읽고 실제 값이
+있는지 확인합니다. 해당 토큰 오류에만 최대 다섯 번 더 시도합니다.
+권한을 바꾸거나 쓰기를 재전송하지 않습니다.
 
 Docker 두 버전에서 재시작 차단용 임시 경로를 제거한 뒤 기존 컨테이너의
 파일 복사가 실패했습니다. 이 경로를 다시 만들지 않고 동일한 데이터 볼륨을

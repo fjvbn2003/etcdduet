@@ -7,6 +7,10 @@ While the version is 0.x, any release may change commands, options or output.
 
 ## [Unreleased]
 
+- Verify the generation value on the learner with a newly issued
+  token. Allow a bounded wait in that test only for a delayed token
+  entry, using the same serializable read and credentials.
+
 - If the removed member exits during a peer read after a planned
   switch, retry the read once from a temporary client. Never replay
   a membership change or write on this path.

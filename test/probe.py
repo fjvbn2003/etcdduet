@@ -108,20 +108,25 @@ def prefix_end(p):
     return bytes(b)
 
 
+def read_range(api, request, wait_for_token=False, **kwargs):
+    """Allow a learner to apply a recent auth entry without changing peers or credentials."""
+    delays = (0, 0.05, 0.1, 0.2, 0.4, 0.8) if wait_for_token and request["serializable"] else (0,)
+    for delay in delays:
+        if delay:
+            time.sleep(delay)
+        st, j = api.call("/v3/kv/range", request, **kwargs)
+        if st != 401 or j != "etcdserver: invalid auth token":
+            break
+    return st, j
+
+
 def list_keys(api, prefix, serializable=True):
     """All keys under a prefix as {key: mod_revision}, read in pages."""
     out, start, end = {}, prefix.encode(), prefix_end(prefix)
     while True:
         request = {"key": b64(start), "range_end": b64(end), "serializable": serializable,
                    "keys_only": True, "limit": "5000"}
-        # A learner can be one auth entry behind its lead after reconnect.
-        # Keep this read on the same node with the same credentials.
-        for delay in (0, 0.05, 0.1, 0.2, 0.4, 0.8):
-            if delay:
-                time.sleep(delay)
-            st, j = api.call("/v3/kv/range", request, timeout=30)
-            if st != 401 or j != "etcdserver: invalid auth token":
-                break
+        st, j = read_range(api, request, wait_for_token=serializable, timeout=30)
         if st != 200:
             return None, j
         for kv in j.get("kvs") or []:
@@ -355,7 +360,10 @@ def cmd_until(a):
 
 
 def cmd_try(a):
-    """One request, to see what a node answers. Prints `STATUS MESSAGE`; exit 0 when the status is 200."""
+    """One request unless explicitly waiting for a new token. Exit 0 for status 200."""
+    if a.wait_for_token and (a.what != "get" or not a.serializable or not a.token_from
+                             or a.token_from == a.node or a.user or a.token_file or a.password is not None):
+        sys.exit("--wait-for-token requires a serializable read with a new token from the other node")
     api = Api(a.node, a.timeout, cert=None if a.cert == "none" else a.cert, conf=a.conf)
     if a.token_from:
         other = Api(a.token_from, a.timeout)
@@ -382,7 +390,7 @@ def cmd_try(a):
                 f.write(j["token"])
             j = "token received"
     elif a.what == "get":
-        st, j = api.call("/v3/kv/range", {"key": k, "serializable": a.serializable})
+        st, j = read_range(api, {"key": k, "serializable": a.serializable}, wait_for_token=a.wait_for_token)
         if st == 200:
             kvs = j.get("kvs") or []
             j = "revision %s, %s" % (j["header"]["revision"], "value %s (mod_revision %s)" % (base64.b64decode(kvs[0].get("value", "")).decode(), kvs[0]["mod_revision"]) if kvs else "no such key")
@@ -511,6 +519,8 @@ def main():
     p.add_argument("--ttl", type=int, default=600)
     p.add_argument("--serializable", action="store_true")
     p.add_argument("--token-from")
+    p.add_argument("--wait-for-token", action="store_true",
+                   help="allow a brief auth propagation delay on the same serializable range read")
     p.add_argument("--token-file")
     p.add_argument("--password")
     p.add_argument("--user")

@@ -98,7 +98,12 @@ sys.exit(0 if r["healthy"] and all(r["nodes"].values()) and not r["reasons"]
   out=$($P watch b x --seconds 2); case "$out" in *"not supported for learner"*) ok "watch on the learner is refused: $(echo "$out" | jf messages)";; *) bad "watch on the learner: $out";; esac
   out=$(q b snapshot save /etcd-data/e01.db | line); case "$out" in *"Server version"*|*"Snapshot saved"*) ok "snapshot save from the learner works";; *) bad "snapshot from the learner: $out";; esac
   out=$($P try b login); case "$out" in *"not supported for learner"*) ok "a password login (Authenticate) at the learner is refused: $out";; *) bad "login at the learner: $out";; esac
-  out=$($P try b get --serializable --token-from a --key "$K_GEN"); case "$out" in 200*) ok "a token obtained from the lead is accepted by the learner for a serializable read";; *) bad "lead's token on the learner: $out";; esac
+  # B can still be applying the authenticated operation when the first range arrives.
+  out=$($P try b get --serializable --token-from a --wait-for-token --key "$K_GEN")
+  case "$out" in
+    200*'"gen"'*) ok "a token obtained from the lead reads the generation on the learner" ;;
+    *) bad "lead's token on the learner: $out" ;;
+  esac
   out=$($P try a get --cert root --key "$K_GEN"); echo "  the root certificate through the JSON gateway, without a token: $out"
   out=$($CT exec ${RIG}-a etcdctl --endpoints=https://127.0.0.1:2379 get x 2>&1 | grep -o '"msg":"[^"]*"' | head -1)
   echo "  etcdctl with --endpoints inside the node's container (which sets ETCDCTL_ENDPOINTS): $out"
