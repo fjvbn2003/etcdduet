@@ -1,16 +1,37 @@
 # etcdduet
 
-[![CI](https://github.com/fjvbn2003/etcdduet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/fjvbn2003/etcdduet/actions/workflows/ci.yml)
-
-[English](README.md) · [빠른 시작](#빠른-시작) · [모니터링과 복구](docs/operations.ko.md) · [통신 단절 실험](https://github.com/fjvbn2003/duet-lab/blob/main/README.ko.md) · [두 VM 시험 결과](test/results/operations.md) · [주 VM 정지와 수동 복구 시험](test/results/manual-recovery.md#한국어)
-
-[데모 열기](https://fjvbn2003.github.io/duet-lab/?engine=etcd&lang=ko) · [백업 복원 실험](https://fjvbn2003.github.io/duet-lab/recovery.html?engine=etcd&lang=ko) · [12개 도구 비교](https://fjvbn2003.github.io/duet-lab/tools.html?tool=etcdduet&lang=ko) · [기여 안내](CONTRIBUTING.ko.md) · [브랜치 전략](BRANCHING.md#한국어)
+[English](README.md) · [빠른 시작](#빠른-시작) · [모니터링과 복구](docs/operations.ko.md) · [Wiki](https://github.com/fjvbn2003/etcdduet/wiki) · [기여 안내](CONTRIBUTING.ko.md) · [보안 제보](SECURITY.md) · [![CI](https://github.com/fjvbn2003/etcdduet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/fjvbn2003/etcdduet/actions/workflows/ci.yml)
 
 **두 번째 서버에 복구용 etcd 복제본을 유지합니다.** 투표 멤버 한 대가
 쓰기를 받고, 학습자 한 대는 비동기로 따라가며 이전 값의 조회와 스냅샷 생성을
 지원합니다. 두 사본을 같은 리비전에서 비교하고 백업을 오프라인으로 확인하거나,
 정기 점검 때 쓰기 역할을 넘길 수 있습니다. Podman 또는 Docker에서 실행하며
 투표 멤버를 잃으면 운영자가 조치해야 합니다.
+
+[성공 응답을 받은 487건 중 B에 228건이 없었던 실험](https://fjvbn2003.github.io/duet-lab/cases/ko/etcdduet.html). 복제 연결을 끊고 A를 멈췄습니다. 양쪽 데이터 디렉터리를 보존하세요. A의 격리와 필요한 리비전, 클라이언트 상태를 확인할 때까지 쓰기를 열지 마세요. [설치 없이 재생](https://fjvbn2003.github.io/duet-lab/?engine=etcd&lang=ko).
+
+## B는 언제 A보다 뒤처졌나요?
+
+`main`에서 **Code → Download ZIP**을 선택하고 압축을 푼 `etcdduet-main` 폴더에서 실행하세요. Git으로 받았다면 저장소 최상위 폴더를 사용하세요.
+
+[별도 시험](test/results/two-guest.json)에서 두 VM 사이의 연결을 끊고 A에 `v2`를 썼습니다. Python 3.9 이상으로 양쪽에서 etcd 키 하나를 읽은 기록을 재생합니다. 서버 접속이나 설정 변경은 없습니다.
+
+```sh
+python3 -I -B test/replay.py --lang ko
+```
+
+예상 출력
+
+```text
+etcdduet  기록 재생
+연결  A=v1  B=v1  검사 통과
+단절  A=v2  B=v1  peer_unavailable
+재연결  A=v2  B=v2  검사 통과
+```
+
+learner에서 이전 값이 읽힐 수 있습니다. 운영자가 장애가 난 투표 노드를 격리하고 클라이언트가 요구하는 리비전을 확인할 때까지 쓰기 전환을 보류하세요. 마지막 줄에서 일치를 확인한 범위는 표본 한 건입니다.
+
+## 배포 전 확인 사항
 
 etcdduet 은 파이썬 파일 하나(표준 라이브러리만 사용)이고, 다음 일을 합니다.
 
@@ -86,6 +107,8 @@ Docker 28.0.4 와, 러너의 일반 사용자로 돌린 Podman 4.9.3 으로 돌�
 확인하세요. 실수로 인한 시작을 막아도 이전 서버를 격리했다는 독립적인 확인이 필요합니다.
 
 ## 빠른 시작
+
+처음에는 실제 계정과 데이터가 없는 시험용 노드 두 대를 사용하세요. [설치와 롤백](https://github.com/fjvbn2003/duet-lab/blob/main/docs/deployment.ko.md)에서 검증한 클라이언트를 준비하는 방법을 확인하세요. 도구를 이전 버전으로 돌려도 엔진 데이터는 복원되지 않습니다.
 
 포트는 기본적으로 `127.0.0.1`에만 게시됩니다. 두 서버를 연결할 때는 아래 예시 주소를
 서로 통신할 수 있는 각 서버의 사설망 주소로 바꾸세요. [포트와 업그레이드](docs/operations.ko.md#포트-설정)
@@ -223,12 +246,25 @@ bin/etcdduet promote --plan
 ```
 
 같은 호스트와 사용자, 같은 옵션으로 5분 안에 한 번만 확인할 수 있습니다.
-실제 확인 코드와 공개해도 되는 작업 기록 번호를 입력하세요.
+격리 증거와 승인한 요청을 확인하고 손실 위험을 수용할 때만 다음 블록을 실행하세요.
+대화형 터미널에서 안내에 따라 코드를 입력한 뒤 공개해도 되는 기록 번호를 입력합니다.
+확신할 수 없다면 Ctrl+C로 입력을 취소하고 쓰기를 중단한 상태로 유지하세요.
 
 ```sh
-read -r CODE
-read -r RECORD
-bin/etcdduet promote --confirm "$CODE" --peer-fenced "$RECORD" --accept-data-loss
+(
+  if ! test -t 0
+  then
+    printf '%s\n' '대화형 터미널에서 실행하세요.' >&2
+    exit 1
+  fi
+  printf '%s\n' '방금 검토한 계획의 일회용 코드를 입력하세요' >&2
+  IFS= read -r CODE || exit 1
+  test -n "$CODE" || exit 1
+  printf '%s\n' '격리를 확인한 작업 기록 번호를 입력하세요' >&2
+  IFS= read -r RECORD || exit 1
+  test -n "$RECORD" || exit 1
+  bin/etcdduet promote --confirm "$CODE" --peer-fenced "$RECORD" --accept-data-loss
+)
 ```
 
 [복구 절차 및 업그레이드 주의 사항](docs/recovery.ko.md)을 읽고 기존 노드를
@@ -323,7 +359,10 @@ Rocky Linux 9.8 x86_64 KubeVirt VM 두 대에서 투표 멤버와 학습자를 �
 
 ## 관련 프로젝트
 
-[pgduet](https://github.com/fjvbn2003/pgduet) 은 같은 생각을 PostgreSQL 에 적용한
-것입니다. 서버 두 대, 세 번째 없음, 사람이 결정합니다. etcd 에서 바랐던 것이 두
-대에서 스스로 절체하는 Patroni 였다면 etcdduet 으로는 얻을 수 없으니 그쪽을
-보십시오.
+서비스 노드는 두 대입니다. 자동 승격은 없습니다. 쓰기 역할을 바꿀 때는 기존 쓰기 경로가 차단됐는지 먼저 확인하세요. PostgreSQL용 [pgduet](https://github.com/fjvbn2003/pgduet)은 논리 복제와 행 단위 충돌 처리를 사용합니다. 두 프로젝트 모두 운영자가 직접 복구합니다.
+
+[두 VM 시험 결과](test/results/operations.md) · [주 VM 정지와 수동 복구 시험](test/results/manual-recovery.md#한국어) · [만료된 승인 거부와 재합류 시험](test/results/approval-expiry.md#한국어)
+
+[백업 복원 실험](https://fjvbn2003.github.io/duet-lab/recovery.html?engine=etcd&lang=ko) · [기존 방식과 비교](https://fjvbn2003.github.io/duet-lab/compare.html?tool=etcdduet&lang=ko) · [도구 안내](https://fjvbn2003.github.io/duet-lab/tools.html?tool=etcdduet&lang=ko) · [복구 사례 12개](https://fjvbn2003.github.io/duet-lab/cases/ko/)
+
+[문제 제보와 시험 결과 공유](https://github.com/fjvbn2003/etcdduet/issues/new/choose) · [브랜치 전략](BRANCHING.md#한국어) · [비공개 보안 제보](SECURITY.md)

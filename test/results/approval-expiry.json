@@ -1,0 +1,125 @@
+{
+  "engine": "etcd",
+  "observed_version": "3.7.4",
+  "image": "gcr.io/etcd-development/etcd@sha256:47d217be8ec4ca943954b5f4bf8029ee9bc0ffb05fbe2a44d579a1f640e03ed4",
+  "cli_sha256": "e1a39c76b362670c58fc115242b086e7d7d6df5742f07e27c64d73ea643f2090",
+  "rechecked_with_cli_sha256": "ee13053babc5d70a39559fc5f2e67b1d365727e6713087cd6a634ff4233723fa",
+  "other_pairs_on_same_hosts": 2,
+  "guests": 2,
+  "os": "Rocky Linux 9.8 x86_64",
+  "python": "3.9.25",
+  "runtime": "rootless Podman 5.8.2",
+  "selinux": "Enforcing",
+  "automatic_restart": false,
+  "confirmation_window_s": 300,
+  "initial_acknowledged_values": 1,
+  "events": [
+    {
+      "at": "2026-12-15T19:43:21+00:00",
+      "step": "baseline",
+      "writer": "a",
+      "role_and_health_checked_both": true,
+      "verified_both": true,
+      "matched_values_per_node": 1
+    },
+    {
+      "at": "2026-12-15T19:43:21+00:00",
+      "step": "connected",
+      "plan_refused": true,
+      "role_unchanged": true
+    },
+    {
+      "at": "2026-12-15T19:45:22+00:00",
+      "step": "writer_halted",
+      "role_unchanged": true,
+      "still_readable": true,
+      "check_exit": 1,
+      "peer_unavailable": true
+    },
+    {
+      "at": "2026-12-15T19:45:29+00:00",
+      "step": "missing_approval",
+      "promotion_refused": true,
+      "role_unchanged": true
+    },
+    {
+      "at": "2026-12-15T19:45:54+00:00",
+      "step": "review",
+      "role_unchanged": true
+    },
+    {
+      "at": "2026-12-15T19:54:35+00:00",
+      "step": "expired_plan",
+      "exit_code": 1,
+      "elapsed_wall_s": 515,
+      "elapsed_monotonic_s": 515,
+      "role_unchanged": true,
+      "original_value": true
+    },
+    {
+      "at": "2026-12-15T19:55:04+00:00",
+      "step": "review",
+      "role_unchanged": true
+    },
+    {
+      "at": "2026-12-15T19:56:08+00:00",
+      "step": "manual_confirmation",
+      "original_writer_off": true,
+      "operator_confirmed": true,
+      "prior_values_retained": 1,
+      "new_value_acknowledged": true,
+      "confirmation_to_new_write_s": 27.33
+    },
+    {
+      "at": "2026-12-15T19:58:02+00:00",
+      "step": "power_return",
+      "stale_containers_running": 0
+    },
+    {
+      "at": "2026-12-15T19:58:14+00:00",
+      "step": "manual_rejoin",
+      "elapsed_s": 11.4
+    },
+    {
+      "at": "2026-12-15T19:58:19+00:00",
+      "step": "post_rejoin",
+      "writer": "b",
+      "role_and_health_checked_both": true,
+      "verified_both": true,
+      "matched_values_per_node": 2
+    },
+    {
+      "at": "2026-12-15T19:58:24+00:00",
+      "step": "post_write",
+      "writer": "b",
+      "role_and_health_checked_both": true,
+      "verified_both": true,
+      "matched_values_per_node": 3
+    },
+    {
+      "at": "2026-12-15T19:59:46+00:00",
+      "step": "pinned_cli_recheck",
+      "writer": "b",
+      "role_and_health_checked_both": true,
+      "verified_both": true,
+      "matched_values_per_node": 3
+    },
+    {
+      "at": "2026-12-15T19:59:50+00:00",
+      "step": "current_cli_recheck",
+      "writer": "b",
+      "role_and_health_checked_both": true,
+      "verified_both": true,
+      "matched_values_per_node": 3
+    }
+  ],
+  "experiment": {
+    "killed": "2026-12-15T19:44:07+00:00",
+    "fenced": "2026-12-15T19:44:23+00:00",
+    "seconds_before_initial_observation": 64,
+    "expired": "2026-12-15T19:54:46+00:00",
+    "back": "2026-12-15T19:57:02+00:00",
+    "verified": "2026-12-15T19:59:27+00:00",
+    "cleaned": "2026-12-15T20:02:13+00:00"
+  }
+}

@@ -17,11 +17,20 @@ A was the voter. Reads used `etcdctl get --consistency=s` on each local endpoint
 
 ## How we checked
 
+The network cut, rolling reboot and [expired approval drill](approval-expiry.md)
+used the same `bin/etcdduet` file and container image. Compare the digest
+below with `sha256sum bin/etcdduet` before using these observations.
+
+```text
+e1a39c76b362670c58fc115242b086e7d7d6df5742f07e27c64d73ea643f2090  bin/etcdduet
+```
+
 - Two x86-64 KubeVirt guests on separate workers, each with 4 vCPUs and
   5 GiB provisioned memory, Rocky Linux 9.8, SELinux enforcing and
   rootless Podman 5.8.2. Both used `gcr.io/etcd-development/etcd:v3.7.4`. The
   recording includes the container image ID and SHA-256 of the code.
-- A temporary rule inside guest B dropped traffic to and from A.
+- The guests communicated over WireGuard. A temporary rule inside
+  guest B dropped traffic to and from A.
   An independent management path stayed available. The observer ran
   `etcdduet check --json --timeout 3` on site A with the pair settings.
   It waited for each row of the table above, then ran `verify --wait 60`.
@@ -61,7 +70,8 @@ check and failed restoration. [Backup drill](../../docs/operations.md#drill-a-co
 
 [Two manual recovery drills](manual-recovery.md) · [Observations](manual-recovery.json)
 
-We killed the original processes and halted A, confirmed that B stayed
+The two linked drills used an earlier build. In those drills we killed
+the original processes and halted A, confirmed that B stayed
 in its existing role, explicitly authorized recovery and rejoined A on
 its original disk. Both copies contained the expected three values.
 The two samples did not exercise concurrent traffic or a destroyed disk.
@@ -75,7 +85,8 @@ on separate workers, rootless Podman 5.8.2, SELinux enforcing and lingering
 user sessions. After moving the services to systemd with the generated units,
 we rebooted B and then A. We required a changed kernel boot ID for each
 restart and checked systemd, the read-only probe, both copies and `verify`.
-The writer was idle during each reboot.
+The writer was idle during each reboot. The three service pairs
+shared these two guests. Each pair kept its original roles.
 
 | Operation | Both read before the next write | Both read after |
 | --- | --- | --- |
@@ -85,6 +96,6 @@ The writer was idle during each reboot.
 
 A stayed the sole voting member. B remained a learner. The lab issued no switch or promote command. In a separate Podman 4.9.3 drill we also moved both services to systemd and restarted each.
 
-These are orderly guest restarts with intact disks. They do not establish
+These tests used intact disks and a requested reboot. They do not establish
 availability under load, safety after a simultaneous outage or recovery
 from lost storage. No role change is authorized by a restart.

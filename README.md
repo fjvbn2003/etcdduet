@@ -1,16 +1,37 @@
 # etcdduet
 
-[![CI](https://github.com/fjvbn2003/etcdduet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/fjvbn2003/etcdduet/actions/workflows/ci.yml)
-
-[한국어](README.ko.md) · [Quick start](#quick-start) · [Monitoring and recovery](docs/operations.md) · [Network partition lab](https://github.com/fjvbn2003/duet-lab) · [Two-VM trial](test/results/operations.md) · [Two manual recovery drills](test/results/manual-recovery.md)
-
-[Replay the outage](https://fjvbn2003.github.io/duet-lab/?engine=etcd) · [Restore drill](https://fjvbn2003.github.io/duet-lab/recovery.html?engine=etcd) · [Compare 12 tools](https://fjvbn2003.github.io/duet-lab/tools.html?tool=etcdduet) · [Contribute](CONTRIBUTING.md) · [Branches](BRANCHING.md)
+[한국어](README.ko.md) · [Quick start](#quick-start) · [Monitoring and recovery](docs/operations.md) · [Wiki](https://github.com/fjvbn2003/etcdduet/wiki) · [Contribute](CONTRIBUTING.md) · [Security](SECURITY.md) · [![CI](https://github.com/fjvbn2003/etcdduet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/fjvbn2003/etcdduet/actions/workflows/ci.yml)
 
 **Keep a recoverable etcd copy on a second server.** One voter accepts
 writes. A learner follows asynchronously and can serve stale reads and
 snapshots. Compare both copies at one revision, verify a backup offline,
 or move leadership during maintenance. This layout uses Podman or Docker
 and requires a human decision after losing the voter.
+
+[B was missing 228 of 487 acknowledged writes](https://fjvbn2003.github.io/duet-lab/cases/etcdduet.html). We interrupted replication and stopped A. Preserve both data directories. Keep writes closed until A is isolated and you can account for the required revision and client state. [Replay the outage](https://fjvbn2003.github.io/duet-lab/?engine=etcd).
+
+## When did B fall behind A?
+
+On `main`, choose **Code → Download ZIP**. Open the extracted `etcdduet-main` directory or the root of your clone.
+
+In a [separate trial](test/results/two-guest.json), we cut the link between two VMs and wrote `v2` to A. Use Python 3.9+ to replay both reads of one etcd key at each step. This example never contacts a server or changes settings.
+
+```sh
+python3 -I -B test/replay.py
+```
+
+Expected output
+
+```text
+etcdduet  recorded trial
+connected  A=v1  B=v1  check passed
+partitioned  A=v2  B=v1  peer_unavailable
+reconnected  A=v2  B=v2  check passed
+```
+
+A read from the learner can be stale. Keep writes closed until an operator has isolated the lost voter and checked the revision required by clients. The last line confirms that one sample matched.
+
+## Before you deploy
 
 It is one Python file (standard library only) that
 
@@ -89,6 +110,9 @@ before moving an existing pair. An honest fencing record matters even
 when accidental restarts are blocked.
 
 ## Quick start
+
+Use two disposable nodes with synthetic data and dedicated test credentials.
+[Install and roll back](https://github.com/fjvbn2003/duet-lab/blob/main/docs/deployment.md) covers the verified client bundle. Rolling the client back does not undo database changes.
 
 Host ports default to `127.0.0.1`. To connect two hosts, replace the
 example addresses with the private link addresses of your servers.
@@ -229,13 +253,26 @@ bin/etcdduet promote --plan
 ```
 
 Confirm once within five minutes on the same host, as the same user and
-with the same options. Enter the displayed code and a non-secret incident
-or change reference on separate lines.
+with the same options. Run this block in an interactive terminal only after
+verifying isolation, reconciling accepted requests and accepting the risk of
+loss. Enter the code and a non-secret incident ID when prompted. If unsure,
+cancel input with Ctrl+C and keep writes paused.
 
 ```sh
-read -r CODE
-read -r RECORD
-bin/etcdduet promote --confirm "$CODE" --peer-fenced "$RECORD" --accept-data-loss
+(
+  if ! test -t 0
+  then
+    printf '%s\n' 'Use an interactive terminal.' >&2
+    exit 1
+  fi
+  printf '%s\n' 'Enter the one-time plan code' >&2
+  IFS= read -r CODE || exit 1
+  test -n "$CODE" || exit 1
+  printf '%s\n' 'Enter the incident ID for the verified isolation' >&2
+  IFS= read -r RECORD || exit 1
+  test -n "$RECORD" || exit 1
+  bin/etcdduet promote --confirm "$CODE" --peer-fenced "$RECORD" --accept-data-loss
+)
 ```
 
 Follow the [recovery and upgrade procedure](docs/recovery.md) to rejoin
@@ -341,7 +378,10 @@ The full list, with what would be needed to measure each item, is in
 
 ## Related
 
-[pgduet](https://github.com/fjvbn2003/pgduet) is the same idea for
-PostgreSQL: two servers, no third, a person decides. If what you wanted from
-etcd was a Patroni that fails over by itself on two servers, etcdduet cannot
-give you that; look there instead.
+Two service nodes. No automatic promotion. Check the old writer is isolated before changing who can write. For PostgreSQL, [pgduet](https://github.com/fjvbn2003/pgduet) uses logical replication and per-row conflict resolution. Neither project provides automatic failover.
+
+[Two-VM trial](test/results/operations.md) · [Two manual recovery drills](test/results/manual-recovery.md) · [Expired approval and rejoin](test/results/approval-expiry.md)
+
+[Restore drill](https://fjvbn2003.github.io/duet-lab/recovery.html?engine=etcd) · [Compare alternatives](https://fjvbn2003.github.io/duet-lab/compare.html?tool=etcdduet&lang=en) · [Tool guide](https://fjvbn2003.github.io/duet-lab/tools.html?tool=etcdduet&lang=en) · [12 recovery cases](https://fjvbn2003.github.io/duet-lab/cases/)
+
+[Report a problem or share a trial](https://github.com/fjvbn2003/etcdduet/issues/new/choose) · [Branches](BRANCHING.md) · [Security](SECURITY.md)

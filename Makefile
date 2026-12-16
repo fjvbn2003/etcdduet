@@ -25,6 +25,7 @@ lint:
 	fi
 
 unit:
+	python3 -B test/test_replay.py
 	python3 test/test_operations.py
 	python3 test/test_snapshot.py
 	python3 test/test_launch.py
