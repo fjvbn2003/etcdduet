@@ -851,7 +851,7 @@ sys.exit(json.load(sys.stdin)["reasons"] != [r for r in sys.argv[1:] if r != "-"
 }
 
 e22() { echo "== e22 only the peer port is cut: both nodes still answer their clients"
-  local i n client_pid
+  local i n client_pid mac
   fresh || return
   Eb down >/dev/null || { bad "stop the follow"; return 1; }
   peer_cert node && python3 -c '
@@ -869,10 +869,12 @@ json.dump(c, open(sys.argv[1], "w"))' "$WORK/conf-b/mount/etcd.json" || { bad "p
   [ $n = 0 ] && ok "12 checks while a client wrote $(J e22 acked) keys: no false alarm" || bad "$n of 12 checks failed under load"
   same_index 30
   # New peer connections are refused from here on. The open ones outlive a network that was away for 30 s, so
-  # another container takes B's address for a moment: its kernel answers A's next segment with a reset.
+  # another container takes B's address for a moment: its kernel answers A's next segment with a reset. It needs
+  # B's MAC address too. Docker derives that from the IP address, Podman does not, and A still has the old one cached.
   peer_cert root
+  mac=$($CT container inspect -f "{{(index .NetworkSettings.Networks \"$RIG-link\").MacAddress}}" "$RIG-b")
   $CT network disconnect "$RIG-link" "$RIG-b"
-  $CT run -d --name "$RIG-m" --network "$RIG-link" --ip "$IP_B" "$IMG" etcd >/dev/null || { bad "start the stand-in"; return 1; }
+  $CT run -d --name "$RIG-m" --network "$RIG-link" --ip "$IP_B" --mac-address "$mac" "$IMG" etcd >/dev/null || { bad "start the stand-in"; return 1; }
   sleep 5; $CT rm -f "$RIG-m" >/dev/null; linkheal || return 1
   sleep 2
   [ "$(role a)" = lead ] && [ "$(role b)" = follow ] && ok "both client ports answer, and the learner still names its leader (term $(sf b raftTerm), the lead's $(sf a raftTerm))" || bad "roles after the cut: A=$(role a), B=$(role b)"
