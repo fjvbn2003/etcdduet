@@ -595,6 +595,29 @@ def put_gen(node, where, gen, lead, how, extra=None, via=None):
     return rec
 
 
+def forks_of(rec):
+    """Every promote in this cluster's history, oldest first: the cluster ID it replaced and the revision it kept.
+
+    A record from before this list existed knows its own promote only, and not the cluster ID it replaced.
+    """
+    forks = rec.get("forks")
+    if isinstance(forks, list):
+        return [f for f in forks if isinstance(f, dict) and type(f.get("revision")) is int]
+    if type(rec.get("from_revision")) is int:
+        return [{"gen": rec["gen"], "revision": rec["from_revision"]}]
+    return []
+
+
+def fork_revision(forks, cluster_id, gen):
+    """The last revision that the cluster of an old directory shares with today's cluster, or None if not recorded."""
+    for f in forks:
+        if f.get("cluster") == cluster_id:
+            return f["revision"]
+        if "cluster" not in f and gen is not None and f.get("gen") == gen + 1:
+            return f["revision"]
+    return None
+
+
 def members(node, where, via=None):
     j = node.ctl(where, "member", "list", via=via)
     out = []
@@ -1227,6 +1250,20 @@ def check_endpoint(node, where, timeout):
     return None
 
 
+def follow_stalled(node, where, applied, timeout):
+    """Does the follow apply nothing at all for `timeout` seconds, although the lead has more for it?
+
+    A learner whose peer connection is cut keeps answering, with its last leader and term. Any progress counts: a
+    follow that is catching up is slow, not cut off, and --max-lag-entries is the limit for that.
+    """
+    end = time.monotonic() + timeout
+
+    def moved():
+        f = check_endpoint(node, where, max(1, int(end - time.monotonic())))
+        return bool(f) and f["applied"] > applied
+    return not wait_for(moved, timeout, 0.2)[0]
+
+
 def cmd_check(args):
     nodes = {"local": False, "peer": False}
     try:
@@ -1264,6 +1301,8 @@ def cmd_check(args):
             metrics["lag_entries"] = lag
             if args.max_lag_entries is not None and lag > args.max_lag_entries:
                 faults.append("lag_exceeded")
+            if lag and follow_stalled(node, "peer" if me is lead else "local", follow["applied"], args.timeout):
+                faults.append("replication_stalled")
             try:
                 side = "local" if me is lead else "peer"
                 members_now = node.ctl(side, "member", "list", via=node.name, timeout=args.timeout, grace=1)
@@ -1656,6 +1695,13 @@ def cmd_verify(args):
         if not same or bad == 0 or time.monotonic() >= deadline:
             break
         time.sleep(0.5)
+    if same and bad == 0 and r["keys"] < args.min_keys:
+        if args.json:
+            say(json.dumps({"identical": False, "error": "below_min_keys", "minimum": args.min_keys, "keys": r["keys"]}))
+        else:
+            say("CANNOT COMPARE: %d keys%s, expected at least %d"
+                % (r["keys"], " under %r" % args.prefix if args.prefix else "", args.min_keys))
+        return 2
     r.update(identical=bad == 0 and same, same_cluster=same, revision=rev, target_revision=target, seconds=round(el, 2))
     if args.json:
         say(json.dumps(r))
@@ -1784,7 +1830,8 @@ def cmd_switch(args):
                 transfer_error = exc
         confirm_transfer(node, me, peer, args.timeout, transfer_error)
         t3 = time.monotonic()
-        put_gen(node, "local", gen, node.member(), "switch")
+        forks = forks_of(rec)
+        put_gen(node, "local", gen, node.member(), "switch", {"forks": forks} if forks else None)
         # From the next line on this node can be the only voting member. Its state file says "lead" before that is
         # true, never after: a lead that believes it is a follow is the one mistake `guard` cannot catch.
         st.update(role="lead", gen=gen, had_follower=True)
@@ -2120,7 +2167,13 @@ def cmd_promote(args):
     if launched.returncode:
         die("could not start the prepared lead. Keep clients isolated and check the runtime and generation.", 1)
     f = wait_member(node, args.start_timeout, "lead")
-    put_gen(node, "local", gen, node.member(), "promote", {"from_revision": info.get("revision"), "bumped": args.bump_revision})
+    try:
+        forks = forks_of(gen_record(node, "local"))
+    except EtcdError:
+        forks = []              # never stop a recovery for this; `salvage` asks for --since where the history is missing
+    forks.append({"cluster": st["cluster_id"], "gen": gen, "revision": info.get("revision")})
+    put_gen(node, "local", gen, node.member(), "promote",
+            {"from_revision": info.get("revision"), "bumped": args.bump_revision, "forks": forks})
     st["cluster_id"] = f["cluster_id"]
     node.save()
     say("PROMOTED in %.0f ms: this node leads generation %d, a new cluster %s, built from its %s"
@@ -2176,7 +2229,7 @@ def cmd_rejoin(args):
 
 def cmd_salvage(args):
     """Start an old data directory as a scratch member without a network and list what was written to it after
-    the revision the current cluster was built from."""
+    the revision at which the directory's own cluster was left behind."""
     node = Node(args)
     st = node.st
     d = args.dir or ([x for x in st["dirs"] if x != st["dir"]] or [None])[-1]
@@ -2185,12 +2238,18 @@ def cmd_salvage(args):
     since = args.since
     if since is None:
         try:
-            rec = gen_record(node, "local" if node.running() else "peer")
+            forks = forks_of(gen_record(node, "local" if node.running() else "peer"))
         except EtcdError as e:
             die("cannot read the revision the current cluster was built from (%s); give --since REVISION" % e, 1)
-        since = rec.get("from_revision")
-        if since is None:
-            die("the current cluster was not made by `promote`, so there is no fork revision; give --since REVISION", 1)
+        if not forks:
+            die("the current cluster has no record of a `promote`, so there is no fork revision; give --since REVISION", 1)
+
+    def note(msg):
+        """What is not a key goes to stderr with --json: stdout is JSON Lines then."""
+        if args.json:
+            print(msg, file=sys.stderr)
+        else:
+            say(msg)
     name = node.name + "-salvage"
     cfg = json.load(open(os.path.join(node.mnt, "etcd.json")))
     cfg.update({"data-dir": "%s/%s" % (DATA, d), "initial-cluster-state": "existing",
@@ -2202,11 +2261,21 @@ def cmd_salvage(args):
     try:
         ok, _ = wait_for(lambda: try_facts_via(node, name), args.start_timeout, 0.2)
         if not ok:
-            die("the old directory %s did not start as a member within %d s:\n%s\n  (Only a directory that was a lead's can be "
-                "started alone; a learner's cannot.)" % (d, args.start_timeout, node.logs(3, name)), 1)
-        j = node.ctl("local", "get", "--consistency=s", "--from-key", "--min-mod-rev=%d" % (int(since) + 1), "--", "", via=name, timeout=120)
+            die("the old directory %s did not start as a member within %d s:\n%s\n  (Only a directory whose lead stopped or was lost "
+                "can be started alone; a learner's cannot, nor one left by `switch`, whose writes the new lead has.)" % (d, args.start_timeout, node.logs(3, name)), 1)
+        if since is None:
+            since = fork_revision(forks, ok["cluster_id"], gen_record(node, "local", via=name).get("gen"))
+            if since is None:
+                die("the current cluster has no record of the revision at which the cluster of %s was left behind. Give "
+                    "--since REVISION: `promote` printed it (\"keys as of revision\"); 0 lists every key in %s" % (d, d), 1)
+        # not a serializable read: this member may still be applying the end of its log
+        j = node.ctl("local", "get", "--from-key", "--min-mod-rev=%d" % (int(since) + 1), "--", "", via=name, timeout=120)
+        last = j["header"]["revision"]
+        if since > last:
+            die("revision %d is beyond the last one in %s (revision %d), so nothing can be said about writes after it. "
+                "It belongs to a later generation; give --since REVISION from the time %s was in use" % (since, d, last, d), 1)
         kvs = [kv for kv in j.get("kvs") or [] if not base64.b64decode(kv.get("key", "")).startswith(KEYS.encode())]
-        say("%s: %d keys were written after revision %s (the directory is at revision %s)" % (d, len(kvs), since, ok["revision"]))
+        note("%s: %d keys were written after revision %s (the directory is at revision %s)" % (d, len(kvs), since, last))
         for kv in kvs if args.json else kvs[:args.limit]:
             k, v = base64.b64decode(kv.get("key", "")), base64.b64decode(kv.get("value", ""))
             if args.json:
@@ -2215,7 +2284,7 @@ def cmd_salvage(args):
                 say("  %s = %s  (revision %s)" % (show_key(k), show_key(v[:60]) + ("..." if len(v) > 60 else ""), kv.get("mod_revision")))
         if not args.json and len(kvs) > args.limit:
             say("  ... and %d more (--limit, or --json for all of them with base64 keys and values)" % (len(kvs) - args.limit))
-        say("Deletions made there after that revision are not listed. Nothing was copied anywhere.")
+        note("Deletions made there after that revision are not listed. Nothing was copied anywhere.")
     finally:
         node.stop(name, remove=True)
         try:
@@ -2682,7 +2751,7 @@ def main():
     fmt = p.add_mutually_exclusive_group()
     fmt.add_argument("--json", action="store_true", help="one machine-readable report")
     fmt.add_argument("--prometheus", action="store_true", help="Prometheus text format, including on failure")
-    p.add_argument("--timeout", type=int, default=5, metavar="S", help="timeout per probe in seconds (default 5)")
+    p.add_argument("--timeout", type=int, default=5, metavar="S", help="timeout per probe in seconds, and how long a follow that is behind may apply nothing (default 5)")
     p.add_argument("--max-lag-entries", type=check_limit, default=None, metavar="N",
                    help="fail above this committed-to-applied Raft gap, entries (no limit by default)")
     p.set_defaults(fn=cmd_check)
@@ -2700,6 +2769,8 @@ def main():
     p.add_argument("--hash", action="store_true", help="compare etcd's history hash instead (fetches the follow's whole database)")
     p.add_argument("--page", type=int, default=2000, help="keys per request (default 2000)")
     p.add_argument("--wait", type=float, default=5, help="seconds to retry lag or differences (default 5, zero for a single observation)")
+    p.add_argument("--min-keys", type=check_limit, default=0, metavar="N",
+                   help="fail when equal copies hold fewer keys than this (default 0: an empty prefix is a match)")
     p.add_argument("--limit", type=int, default=10, help="differences to print (default 10)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_verify)
@@ -2734,9 +2805,10 @@ def main():
     p = sub.add_parser("salvage", help="list what an old data directory of this node holds that was written after the promote")
     node(p)
     p.add_argument("--dir", help="the old directory (default: the most recent one)")
-    p.add_argument("--since", type=int, help="list keys modified after this revision (default: the revision `promote` started from)")
+    p.add_argument("--since", type=int, help="list keys modified after this revision (default: the one at which a "
+                                                "`promote` left this directory's cluster behind; 0 lists every key)")
     p.add_argument("--limit", type=int, default=20, help="keys to print (default 20)")
-    p.add_argument("--json", action="store_true", help="one JSON object per key, keys and values in base64")
+    p.add_argument("--json", action="store_true", help="one JSON object per key and line, keys and values in base64; the summary goes to stderr")
     p.add_argument("--start-timeout", type=int, default=60)
     p.set_defaults(fn=cmd_salvage)
 
@@ -2795,8 +2867,8 @@ def main():
     if args.cmd == "verify":
         if args.page < 1 or args.limit < 0 or not 0 <= args.wait < float("inf"):
             ap.error("verify: --page must be positive, --limit nonnegative and --wait finite and nonnegative")
-        if args.hash and (args.prefix or args.keys_only):
-            ap.error("verify: --hash covers all keys and values. Omit --prefix and --keys-only")
+        if args.hash and (args.prefix or args.keys_only or args.min_keys):
+            ap.error("verify: --hash covers all keys and values. Omit --prefix, --keys-only and --min-keys")
     if args.cmd == "promote" and not 0 <= args.bump_revision < 2 ** 63:
         ap.error("--bump-revision must fit a nonnegative signed 64-bit integer")
     if args.cmd == "check" and not 1 <= args.timeout <= 999:

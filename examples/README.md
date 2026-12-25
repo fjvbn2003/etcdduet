@@ -289,15 +289,17 @@ directory is kept. To see the writes that only server 1 had when it died:
 
 ```sh
 etcdduet salvage
-etcdduet salvage --json > only-on-old-lead.jsonl     # keys and values in base64
+etcdduet salvage --json > only-on-old-lead.jsonl     # one object per line, keys and values in base64
 ```
 
 `salvage` starts the old directory in a container without a network, lists
 the keys written after the revision the new cluster was built from, and
-stops it. It copies nothing. Whether to write any of those keys into the
-running pair is your decision, key by key. Compare against client records
-before restoring traffic. Deletions made on the old
-lead in its last moments are not listed.
+stops it. It copies nothing. With `--json` the summary goes to the terminal
+(stderr), not into the file. After more than one promote, name each old
+directory with `--dir`. Whether to write any of those keys into the running
+pair is your decision, key by key. Compare against client records before
+restoring traffic. Deletions made on the old lead in its last moments are
+not listed.
 
 Never start the old lead's container directly with `docker start` or
 `podman start`. That skips the guard, and the old lead comes up as a second

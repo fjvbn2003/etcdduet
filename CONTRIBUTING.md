@@ -121,7 +121,7 @@ taken. How long a full run took is in
 
 | File | What it is |
 |---|---|
-| `test/scenarios.sh` | The scenarios e01 to e21 (e13, e17 and e18 are not in it; see [docs/scenarios.md](docs/scenarios.md#not-measured)). This is the test suite. |
+| `test/scenarios.sh` | The scenarios e01 to e23 (e13, e17 and e18 are not in it; see [docs/scenarios.md](docs/scenarios.md#not-measured)). This is the test suite. |
 | `test/lib.sh` | The rig: two nodes started with the real `etcdduet up`, and the link between them. |
 | `test/probe.py` | The application's side: a client of etcd's JSON gateway that counts what was acknowledged. |
 | `test/explore/e00.sh` | The exploration that settled how `promote` works. It uses plain etcd without TLS, on its own containers (`ed-x-*`) and network (10.112.9.0/24). |

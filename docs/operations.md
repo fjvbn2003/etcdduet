@@ -25,11 +25,12 @@ bin/etcdduet check --prometheus --max-lag-entries 100
 | JSON schema 1 | `tool`, `healthy`, `nodes` (`local`, `peer`), `reasons` and numeric `metrics`. Missing measurements are unknown. |
 | Prometheus | `duet_healthy{tool="etcdduet"}` is 1 or 0. `duet_node_up` records probe responses. `duet_fault` appears only for active reasons. Tool measurements start with `duet_etcdduet_`. |
 
-The threshold above is an example. `--timeout` accepts 1 to 999 seconds per probe, default 5. Use a separate deadline for the whole command. A missing response can also mean that the probe lacks access.
+The threshold above is an example. `--timeout` accepts 1 to 999 seconds per probe, default 5. A learner that is behind is watched for up to the same time again. Use a separate deadline for the whole command. A missing response can also mean that the probe lacks access.
 
 The local running container queries endpoint status on both sides and lists members through the voter. The check requires a shared cluster ID, distinct member IDs, one leader and one learner in the same term, and no endpoint errors. It does not update saved state or start a helper container.
 
 - `local_lead` is 1 on the voter. `lag_entries` is the leader's Raft index minus the learner's applied index, floored at zero. It counts log entries, including internal operations. There is no default ceiling.
+- `replication_stalled` means that the learner was behind and applied nothing more for `--timeout` seconds. This is how a cut peer port (2380) shows: the learner then still answers clients, with its last leader and term. It needs a gap, so on an idle pair the fault appears with the first check after the next write. `status` does not depend on that, because it writes. A learner that is behind but moving is healthy unless `--max-lag-entries` says otherwise. A learner that is just being sent the whole database applies nothing meanwhile and can report this fault until it is loaded.
 - `certificate_expiration_timestamp_seconds` is the earliest local certificate expiry in Unix seconds. Unreadable certificates and certificates expiring in 30 days or less are faults. Check both hosts separately.
 
 ## Collect from a scheduler
@@ -41,6 +42,8 @@ With [Duet Lab](https://github.com/fjvbn2003/duet-lab) checked out alongside thi
   bin/etcdduet --max-lag-entries 100
 ```
 
+Use a Duet Lab version that knows the reason `replication_stalled`. An older one treats a report with this reason as a failed probe.
+
 [Collector setup and alert rules](https://github.com/fjvbn2003/duet-lab/tree/main/monitoring) cover failed probes, missing files and stale samples. Treat an alert as a request to investigate. Never automate a role change or repair from this signal.
 
 ## Recovery checklist
@@ -50,7 +53,7 @@ The CLI locks local lifecycle operations by OS account and container name. Indep
 1. Check both hosts, certificate expiry, storage alarms and membership. A learner can answer serializable reads with old values. Treat a voter outage as a write outage.
 2. If both machines work, use `switch` on the follow for planned maintenance and rejoin the former voter. If a switch was interrupted, inspect membership before another command. Never promote a learner based only on a failed probe.
 3. If the voter is lost, isolate it first. Review `promote --plan` on the learner and follow the [operator procedure](recovery.md). A manual promotion creates a new cluster and can lose acknowledged writes. Clients must authenticate again and rebuild watches from fresh state.
-4. Preserve old directories. Review `rejoin` and inspect what remains with `salvage`. Compare both copies at one revision after they reconnect.
+4. Preserve old directories. Review `rejoin` and inspect what remains with `salvage --dir` for [each old directory](recovery.md#what-only-an-old-directory-holds). Compare both copies at one revision after they reconnect.
 
 ### Drill a copied backup
 
@@ -165,7 +168,10 @@ before a final recovery comparison.
 `--wait` defaults to five seconds. Zero requests a single observation.
 This is a retry budget. Individual reads, hashing and copying can take
 longer. Apply an overall deadline in the caller. `--keys-only` skips values
-and `--prefix` restricts the range. Neither can be used with `--hash`.
+and `--prefix` restricts the range. A prefix without keys on either node is
+a match too. Give `--min-keys N` to exit 2 (`error` is `below_min_keys`)
+when equal copies hold fewer keys than expected. Without a prefix the count
+includes the tool's own keys. None of the three can be used with `--hash`.
 Use `check` separately to assess the current role and replication lag.
 A successful comparison does not cover later acknowledgements.
 

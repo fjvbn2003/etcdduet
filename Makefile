@@ -31,6 +31,7 @@ unit:
 	python3 test/test_launch.py
 	python3 test/test_promotion.py
 	python3 test/test_verify.py
+	python3 test/test_salvage.py
 	python3 test/test_sandbox.py
 
 test: unit

@@ -152,7 +152,7 @@ class Verify(unittest.TestCase):
         self.node = mock.Mock()
         self.node.running.return_value = True
         self.args = argparse.Namespace(
-            prefix=None, wait=0, keys_only=False, page=2000, limit=10, hash=False, json=True
+            prefix=None, wait=0, keys_only=False, page=2000, limit=10, hash=False, json=True, min_keys=0
         )
         self.lead, self.follow = endpoint(1, 10), endpoint(2, 10)
         self.read = mock.Mock(return_value=(self.lead, self.follow))
@@ -236,6 +236,16 @@ class Verify(unittest.TestCase):
         self.assertFalse(result["identical"])
         self.assertEqual(self.compare.call_count, 1)
 
+    def test_an_empty_match_fails_when_a_minimum_is_given(self):
+        self.compare.return_value["keys"] = 0
+        self.assertEqual(self.invoke()[0], 0)
+        self.args.min_keys = 1
+        status, result = self.invoke()
+        self.assertEqual(status, 2)
+        self.assertEqual(result, dict(identical=False, error="below_min_keys", minimum=1, keys=0))
+        self.compare.return_value["keys"] = 1
+        self.assertEqual(self.invoke()[0], 0)
+
     def test_invalid_hashes_cannot_agree(self):
         self.args.hash = True
         for bad in [
@@ -259,6 +269,8 @@ class Verify(unittest.TestCase):
             "--wait -1",
             "--hash --keys-only",
             "--hash --prefix hello",
+            "--hash --min-keys 1",
+            "--min-keys -1",
         ]:
             with self.subTest(flags=flags):
                 p = subprocess.run(

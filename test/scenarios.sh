@@ -7,7 +7,7 @@
 set -u
 cd "$(dirname "$0")/.." || exit 1
 # Check the whole selection before creating a sandbox or contacting the runtime.
-scenarios=(e01 e02 e03 e04 e05 e06 e07 e08 e09 e10 e11 e12 e14 e15 e16 e19 e20 e21)
+scenarios=(e01 e02 e03 e04 e05 e06 e07 e08 e09 e10 e11 e12 e14 e15 e16 e19 e20 e21 e22 e23)
 [ "$#" -gt 0 ] || set -- "${scenarios[@]}"
 for requested in "$@"; do
   found=0
@@ -832,6 +832,95 @@ e21() { echo "== e21 a new follow joins through a database snapshot while nobody
   out=$(Eb settle 2>&1); rc=$?; echo "$out" | ind
   [ $rc = 0 ] && [ "$(role b)" = follow ] && ok "\`etcdduet settle\` (the unit runs it after every start) leaves the follow answering" || bad "settle (rc=$rc): $out"
   check "verify says IDENTICAL" Ea verify --wait 20
+}
+
+# peer_cert node|root: the certificate B shows on the peer port. A refuses root's there in both directions,
+# while B's client port keeps the node certificate. etcd reads the files again for every new connection.
+peer_cert() {
+  cp "$WORK/conf-b/mount/$1.crt" "$WORK/conf-b/mount/peer.crt" && cp "$WORK/conf-b/mount/$1.key" "$WORK/conf-b/mount/peer.key"
+}
+# expect_check NODE EXIT REASON|- [options]: `check` on this node has this exit status and exactly this reason
+expect_check() {
+  local n=$1 want=$2 reason=$3 report rc; shift 3
+  report=$("E$n" check --json "$@"); rc=$?
+  if [ "$rc" = "$want" ] && echo "$report" | python3 -c '
+import json, sys
+sys.exit(json.load(sys.stdin)["reasons"] != [r for r in sys.argv[1:] if r != "-"])' "$reason"; then
+    ok "check${*:+ $*} on $n: exit $rc, reasons: $reason, lag_entries $(echo "$report" | jf metrics.lag_entries)"
+  else bad "check${*:+ $*} on $n: $report (rc=$rc)"; fi
+}
+
+e22() { echo "== e22 only the peer port is cut: both nodes still answer their clients"
+  local i n client_pid
+  fresh || return
+  Eb down >/dev/null || { bad "stop the follow"; return 1; }
+  peer_cert node && python3 -c '
+import json, sys
+c = json.load(open(sys.argv[1]))
+c["peer-transport-security"].update({"cert-file": "/etc/etcdduet/peer.crt", "key-file": "/etc/etcdduet/peer.key"})
+json.dump(c, open(sys.argv[1], "w"))' "$WORK/conf-b/mount/etcd.json" || { bad "prepare the peer certificate"; return 1; }
+  Eb up >/dev/null || { bad "start the follow"; return 1; }
+  wait_healthy; same_index 10
+  expect_check a 0 -
+  $P load --node a --seconds 15 --prefix w: --rate 200 --out "$WORK/e22.ack" > "$WORK/e22.json" &
+  client_pid=$!
+  n=0; for _ in 1 2 3 4 5 6; do Ea check >/dev/null || n=$((n + 1)); Eb check >/dev/null || n=$((n + 1)); done
+  wait "$client_pid"
+  [ $n = 0 ] && ok "12 checks while a client wrote $(J e22 acked) keys: no false alarm" || bad "$n of 12 checks failed under load"
+  same_index 30
+  # New peer connections are refused from here on. The open ones outlive a network that was away for 30 s, so
+  # another container takes B's address for a moment: its kernel answers A's next segment with a reset.
+  peer_cert root
+  $CT network disconnect "$RIG-link" "$RIG-b"
+  $CT run -d --name "$RIG-m" --network "$RIG-link" --ip "$IP_B" "$IMG" etcd >/dev/null || { bad "start the stand-in"; return 1; }
+  sleep 5; $CT rm -f "$RIG-m" >/dev/null; linkheal || return 1
+  sleep 2
+  [ "$(role a)" = lead ] && [ "$(role b)" = follow ] && ok "both client ports answer, and the learner still names its leader (term $(sf b raftTerm), the lead's $(sf a raftTerm))" || bad "roles after the cut: A=$(role a), B=$(role b)"
+  expect_check a 0 -
+  echo "  (nothing was written since the cut: the follow lacks nothing, and check cannot see the cut)"
+  for i in 1 2 3 4 5 6 7 8 9 10; do q a put "stranded/$i" 1 >/dev/null; done
+  sleep 2
+  n=$(q b get --consistency=s --prefix stranded/ --count-only -w fields | sed -n 's/^"Count" : //p')
+  [ "$n" = 0 ] && ok "none of ten acknowledged writes is on the follow" || bad "the peer port was not cut (count: $n)"
+  expect_check a 1 replication_stalled
+  expect_check b 1 replication_stalled --max-lag-entries 100
+  if Ea status >/dev/null; then bad "status is HEALTHY during the cut"; else ok "status says DEGRADED too"; fi
+  peer_cert node; same_index 30
+  expect_check a 0 -
+  expect_check b 0 -
+  check "verify says IDENTICAL" Ea verify --wait 20
+}
+
+e23() { echo "== e23 salvage a directory that two promotes left behind"
+  local out rc
+  fresh || return
+  q a put order/1 both >/dev/null; same_index 10
+  $CT network disconnect "$RIG-link" "$RIG-b"
+  q a put order/2 only-on-a >/dev/null; q a put order/3 only-on-a >/dev/null
+  $CT kill -s KILL "$RIG-a" >/dev/null
+  $CT network connect --ip "$IP_B" "$RIG-link" "$RIG-b" >/dev/null 2>&1
+  { recover_node Eb a && Ea rejoin --yes; } >/dev/null || { bad "first promote and rejoin"; return 1; }
+  out=$(Ea salvage --dir gen-1 2>&1); rc=$?; echo "$out" | ind
+  case "$rc $out" in "0 gen-1: 2 keys "*order/2*order/3*) ok "after one promote, salvage lists the two writes only gen-1 has";; *) bad "salvage after the first promote (rc=$rc)";; esac
+  q b put order/4 both >/dev/null; same_index 10
+  $CT kill -s KILL "$RIG-b" >/dev/null
+  { recover_node Ea b && Eb rejoin --yes; } >/dev/null || { bad "second promote and rejoin"; return 1; }
+  echo "  the generation record now: $(q a get --print-value-only "$K_GEN" | grep -v '^{"level"')"
+  out=$(Ea salvage --dir gen-1 2>&1); rc=$?; echo "$out" | ind
+  case "$rc $out" in "0 gen-1: 2 keys "*order/2*order/3*) ok "after a second promote it still lists them";; *) bad "salvage after the second promote (rc=$rc)";; esac
+  out=$(Ea salvage --dir gen-1 --since 1000008 2>&1); rc=$?; echo "$out" | ind
+  [ $rc = 1 ] && ok "a revision beyond the directory is refused, not answered with 0 keys" || bad "salvage --since 1000008 (rc=$rc)"
+  out=$(Ea salvage --dir gen-1 --since 4 --json 2>/dev/null | python3 -c '
+import base64, json, sys
+print(" ".join(base64.b64decode(json.loads(line)["key"]).decode() for line in sys.stdin))' 2>&1 | tail -1)
+  [ "$out" = "order/2 order/3" ] && ok "every line of salvage --json is a JSON object" || bad "salvage --json: $out"
+  echo "  -- a planned switch afterwards keeps the history"
+  { Eb switch && Ea rejoin --yes; } >/dev/null || { bad "switch and rejoin"; return 1; }
+  out=$(Ea salvage --dir gen-1 2>&1); rc=$?
+  case "$rc $out" in "0 gen-1: 2 keys "*) ok "after a switch it still lists them";; *) bad "salvage after the switch (rc=$rc): $out";; esac
+  out=$(Ea salvage --dir gen-3 --start-timeout 10 2>&1); rc=$?
+  case "$rc $out" in "1 "*"did not start as a member"*"left by \`switch\`"*) ok "the directory that the switch left cannot be started alone, and salvage says so";; *) bad "salvage of the switched directory (rc=$rc): $out";; esac
+  check "status says HEALTHY" Ea status
 }
 
 T_START=$(ms)

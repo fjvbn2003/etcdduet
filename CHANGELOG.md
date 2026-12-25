@@ -7,6 +7,27 @@ While the version is 0.x, any release may change commands, options or output.
 
 ## [Unreleased]
 
+- `salvage` could report "0 keys" for a directory that still held the only
+  copy of acknowledged writes. It compared every old directory with the
+  latest promotion. Now each promotion is kept in the generation record and
+  `salvage` uses the one that left the directory's own cluster behind. It
+  refuses a revision beyond the last one in the directory.
+  **Existing pairs**: nothing to run. Earlier versions recorded only the
+  latest promotion, so for a directory from before that one `salvage` now
+  exits 1 and asks for `--since`. If an earlier version answered "0 keys"
+  after a second promotion, [check that directory again](docs/recovery.md#what-only-an-old-directory-holds)
+  before removing it. Use the new version on both nodes: a promotion or
+  switch by the old one drops the history again.
+- `check` reports `replication_stalled` when the follow is behind and applies
+  nothing for `--timeout` seconds. Until now a cut peer port left `check`
+  HEALTHY. Such a check takes up to `--timeout` longer. The JSON schema stays
+  1 with one new reason. Duet Lab needs a version that knows it.
+- **Breaking**. `salvage --json` prints only JSON objects, one per line. The
+  summary and the note on deletions moved to stderr. Scripts that skipped the
+  first and last line must stop doing so.
+- Add `verify --min-keys N`. Equal copies with fewer keys, such as a
+  misspelled `--prefix`, then exit 2. The default stays 0.
+
 - Read the system monotonic clock in whole seconds for operator confirmation
   on Python 3.6, where `clock_gettime_ns` is unavailable. Refuse promotion
   if either clock cannot be read. The five-minute window and one-use

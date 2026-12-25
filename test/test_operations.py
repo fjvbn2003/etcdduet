@@ -1,6 +1,8 @@
 """Offline regression tests. No runtime or cluster is needed."""
 import hashlib
 import argparse
+import contextlib
+import io
 import json
 from pathlib import Path
 import os
@@ -98,6 +100,54 @@ class CheckOutput(unittest.TestCase):
             self.assertEqual(self.probe(*options).returncode, 2)
 
 
+class CheckReplication(unittest.TestCase):
+    """A learner keeps its last leader and term after the peer link is cut. Only its applied index tells."""
+
+    def check(self, *follow, **options):
+        lead = dict(cluster_id="c", member_id=1, role="lead", leader=1, term=3, raft_index=30, applied=30, errors=[])
+        reads = [dict(cluster_id="c", member_id=2, role="follow", leader=1, term=3, raft_index=n, applied=n, errors=[])
+                 if n else None for n in follow]
+        self.polls = 0
+
+        def ask(node, where, timeout):
+            if where == ("local" if options.get("on") == "lead" else "peer"):
+                return lead
+            self.polls += 1
+            return reads.pop(0) if len(reads) > 1 else reads[0]
+        node = mock.Mock(st=dict(initialised=True), mnt="")
+        node.ctl.return_value = dict(members=[dict(ID=1), dict(ID=2, isLearner=True)])
+        args = argparse.Namespace(json=True, prometheus=False, timeout=1, max_lag_entries=options.get("limit"))
+        out = io.StringIO()
+        with mock.patch.dict(tool["cmd_check"].__globals__, {
+            "Node": lambda *a, **kw: node, "check_endpoint": ask, "cert_end": lambda _: 1e11,
+        }), contextlib.redirect_stdout(out):
+            rc = tool["cmd_check"](args)
+        report = json.loads(out.getvalue())
+        self.assertEqual(report["healthy"], rc == 0)
+        return report
+
+    def test_a_follow_that_applies_nothing_is_a_fault_below_the_lag_limit(self):
+        for on in ("lead", "follow"):
+            with self.subTest(on=on):
+                report = self.check(20, on=on, limit=100)
+                self.assertEqual(report["reasons"], ["replication_stalled"])
+                self.assertEqual(report["metrics"]["lag_entries"], 10)
+
+    def test_a_follow_that_stops_answering_while_behind_is_not_healthy(self):
+        self.assertEqual(self.check(20, None)["reasons"], ["replication_stalled"])
+
+    def test_a_follow_that_moves_is_healthy_however_far_behind(self):
+        for later in (21, 30, 35):
+            with self.subTest(later=later):
+                report = self.check(20, None, 20, later)
+                self.assertEqual(report["reasons"], [])
+                self.assertEqual(report["metrics"]["lag_entries"], 10)
+
+    def test_no_second_look_without_a_gap(self):
+        self.assertEqual(self.check(30)["reasons"], [])
+        self.assertEqual(self.polls, 1)
+
+
 class ManualSwitch(unittest.TestCase):
     """Never remove a member based on stale, partial or aliased status."""
     def setUp(self):
@@ -107,6 +157,7 @@ class ManualSwitch(unittest.TestCase):
         self.node.st = {"peer": "b", "gen": 2, "role": "follow"}
         self.node.member.return_value = "a"
         self.args = argparse.Namespace(timeout=0.2)
+        self.record = {"gen": 2, "lead": "b"}
         self.me = dict(cluster_id="c", member_id=11, role="follow", learner=True,
                        is_leader=False, leader=22, term=4, errors=[])
         self.peer = dict(cluster_id="c", member_id=22, role="lead", learner=False,
@@ -129,7 +180,7 @@ class ManualSwitch(unittest.TestCase):
             "Node": lambda _: self.node,
             "both": sample,
             "members": listing,
-            "gen_record": lambda *args: {"gen":2,"lead":"b"},
+            "gen_record": lambda *args: self.record,
             "say": lambda *args: None,
             "facts": lambda *args: self.local,
         }), mock.patch("sys.stderr"):
@@ -178,6 +229,21 @@ class ManualSwitch(unittest.TestCase):
         self.assertEqual(sum(("move-leader" in x) for x in calls), 1)
         self.assertEqual(sum(("remove" in x) for x in calls), 1)
         self.node.save.assert_called_once()
+
+    def test_switch_keeps_the_fork_history_of_earlier_promotes(self):
+        fork = dict(cluster="c1", gen=2, revision=4)
+        for record, forks in ((dict(self.record, forks=[fork]), [fork]),
+                              (dict(self.record, how="promote", from_revision=4), [dict(gen=2, revision=4)]),
+                              (self.record, None)):
+            self.node.reset_mock()
+            self.node.st["gen"] = 2
+            self.record = record
+            with self.subTest(record=record):
+                self.assertEqual(self.run_switch([(self.me, self.peer), (self.local, self.remote)],
+                                                 [self.initial, self.voters]), 0)
+                stored = [json.loads(c[0][-1]) for c in self.node.ctl.call_args_list if tool["KEY_GEN"] in c[0]]
+                self.assertEqual([r.get("forks") for r in stored], [forks])
+                self.assertEqual((stored[0]["gen"], stored[0]["how"]), (3, "switch"))
 
     def test_malformed_timeouts_do_not_enter_live_path(self):
         for value in ("nan", "inf", "-1", "0", "100000"):

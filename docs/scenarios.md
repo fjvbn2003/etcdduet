@@ -21,7 +21,7 @@ will do: see [Test hosts](#test-hosts) and [Not measured](#not-measured).
 - Scenarios: [e00](#e00) [e01](#e01) [e02](#e02) [e03](#e03) [e04](#e04)
   [e05](#e05) [e06](#e06) [e07](#e07) [e08](#e08) [e09](#e09) [e10](#e10)
   [e11](#e11) [e12](#e12) [e14](#e14) [e15](#e15) [e16](#e16) [e19](#e19)
-  [e20](#e20) [e21](#e21)
+  [e20](#e20) [e21](#e21) [e22](#e22) [e23](#e23)
 - [Where the measurement differed from the plan](#plan)
 - [Where etcd differed from its documentation, or surprised](#upstream)
 - [Not measured](#not-measured)
@@ -953,6 +953,77 @@ index, and a member that has just been handed a database 12,000 entries
 ahead seems to stay in that state until the next entry arrives. Its own
 announcement would be that entry, and is what gets refused. The etcd source
 was not read to confirm this.
+
+<a id="e22"></a>
+
+## e22: only the peer port is cut
+
+Added after 0.1.0, so it is not in runs 1 and 2. The output below is from
+2026-12-25, on the same laptop, with 16 containers of other projects
+running at the start. The follow shows a certificate on its peer port that
+the lead does not accept. Its client port keeps the right one.
+
+```text
+== e22 only the peer port is cut: both nodes still answer their clients
+ok    check on a: exit 0, reasons: -, lag_entries 0
+ok    12 checks while a client wrote 1552 keys: no false alarm
+ok    both client ports answer, and the learner still names its leader (term 3, the lead's 3)
+ok    check on a: exit 0, reasons: -, lag_entries 0
+(nothing was written since the cut: the follow lacks nothing, and check cannot see the cut)
+ok    none of ten acknowledged writes is on the follow
+ok    check on a: exit 1, reasons: replication_stalled, lag_entries 10
+ok    check --max-lag-entries 100 on b: exit 1, reasons: replication_stalled, lag_entries 10
+ok    status says DEGRADED too
+ok    check on a: exit 0, reasons: -, lag_entries 0
+ok    check on b: exit 0, reasons: -, lag_entries 0
+ok    verify says IDENTICAL
+(e22 took 64 s)
+```
+
+- A learner that has lost its lead keeps its last leader and term, so these
+  two values say nothing about the link.
+- Before `check` watched for progress, the two lines with
+  `replication_stalled` were HEALTHY with the same gap of ten entries.
+- Until something is written after the cut, `check` stays healthy. `status`
+  writes a marker and does not depend on that.
+
+<a id="e23"></a>
+
+## e23: salvage after two promotes
+
+Also added after 0.1.0, from the same run as e22. A leads generation 1 and
+accepts two writes that B never receives. B is promoted, A rejoins, B is
+lost, A is promoted, B rejoins.
+
+```text
+== e23 salvage a directory that two promotes left behind
+| gen-1: 2 keys were written after revision 4 (the directory is at revision 6)
+|   order/2 = only-on-a  (revision 5)
+|   order/3 = only-on-a  (revision 6)
+| Deletions made there after that revision are not listed. Nothing was copied anywhere.
+ok    after one promote, salvage lists the two writes only gen-1 has
+the generation record now: {"bumped": 1000000, "forks": [{"cluster": "1f6ce97fe018229d", "gen": 2, "revision": 4}, {"cluster": "cb59b9544b7c9f6", "gen": 3, "revision": 1000008}], "from_revision": 1000008, "gen": 3, "how": "promote", "lead": "10.112.7.11", "since": "2026-12-25T01:27:13Z"}
+| gen-1: 2 keys were written after revision 4 (the directory is at revision 6)
+|   order/2 = only-on-a  (revision 5)
+|   order/3 = only-on-a  (revision 6)
+| Deletions made there after that revision are not listed. Nothing was copied anywhere.
+ok    after a second promote it still lists them
+| etcdduet: revision 1000008 is beyond the last one in gen-1 (revision 6), so nothing can be said about writes after it. It belongs to a later generation; give --since REVISION from the time gen-1 was in use
+ok    a revision beyond the directory is refused, not answered with 0 keys
+ok    every line of salvage --json is a JSON object
+-- a planned switch afterwards keeps the history
+ok    after a switch it still lists them
+ok    the directory that the switch left cannot be started alone, and salvage says so
+ok    status says HEALTHY
+(e23 took 119 s)
+```
+
+Before this scenario existed, `salvage` compared `gen-1` with revision
+1000008, the latest promote's, and answered "0 keys". Those two writes
+were nowhere else.
+
+The directory that the switch left cannot be started alone: its node was
+removed from that cluster. Its writes had moved to the new lead before that.
 
 <a id="rig"></a>
 

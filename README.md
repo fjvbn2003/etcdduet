@@ -183,6 +183,7 @@ bin/etcdduet check --prometheus --max-lag-entries 100
 ```
 
 A healthy check exits 0. A degraded check exits 1. The threshold above is an example.
+If only the peer port is cut, `check` reports `replication_stalled` once a write is waiting for the follow.
 Use `verify-backup FILE` after copying a snapshot. An existing destination requires explicit `backup --to FILE --replace`.
 
 See the [operations guide](docs/operations.md) for metrics and recovery steps.
@@ -199,11 +200,11 @@ To try a partition on a disposable pair, run
 | `guard` | May this node's etcd start? Asks the peer which generation it leads | 0 yes, 1 no |
 | `check [--json] [--max-lag-entries N]` | Read-only replication checks. Also accepts `--prometheus`. | 0 healthy, 1 degraded |
 | `status [--json]` | Roles, generation, lag, a marker write timed to the follow, certificate expiry, old directories | 0 HEALTHY, 1 DEGRADED |
-| `verify [--keys-only] [--prefix P] [--hash] [--json]` | [Wait for the initial high-water mark](docs/operations.md#verification-during-replication-lag) and compare at a fixed revision | 0 identical, 1 different or behind, 2 check failed |
+| `verify [--keys-only] [--prefix P] [--min-keys N] [--hash] [--json]` | [Wait for the initial high-water mark](docs/operations.md#verification-during-replication-lag) and compare at a fixed revision | 0 identical, 1 different or behind, 2 check failed |
 | `switch` | Planned exchange of roles. Run on the follow: it becomes the lead; then `rejoin --yes` on the old lead | 0 done, 1 refused or stopped half way |
 | `promote --plan [--from-db]` | Review [the candidate and confirmation procedure](docs/recovery.md) after fencing the voter | 0 plan created, 1 refused |
 | `rejoin [--yes] [--fresh]` | Make this node the follow of the peer on a new directory; the old one is kept | 0 joined, 1 nothing changed |
-| `salvage [--dir D] [--json]` | List what an old directory of this node holds that was written after the promote | 0 |
+| `salvage [--dir D] [--since R] [--json]` | List what an old directory of this node holds that was written after the promote that [left it behind](docs/recovery.md#what-only-an-old-directory-holds) | 0 listed, 1 cannot tell |
 | `backup [--to FILE] [--replace]` | A snapshot of this node, checked with `etcdutl` | 0 |
 | `verify-backup FILE [--restore-test]` | Check the SHA-256 trailer offline. Optionally restore and inspect an isolated backend | 0 checked, 1 failed |
 | `ctl [--peer] -- ARGS` | `etcdctl ARGS` on this node (or the peer) as root | etcdctl's |

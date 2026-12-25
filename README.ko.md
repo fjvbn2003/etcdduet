@@ -177,6 +177,7 @@ bin/etcdduet check --prometheus --max-lag-entries 100
 ```
 
 정상은 종료 코드 0, 이상 감지는 1입니다. 위 기준값은 예시입니다.
+피어 포트만 끊기면 follow 가 받지 못한 쓰기가 생긴 뒤부터 `check`가 `replication_stalled`를 보고합니다.
 스냅샷을 복사한 뒤 `verify-backup FILE`로 검사합니다. 기존 파일을 교체하려면 `backup --to FILE --replace`를 명시합니다.
 
 [운영 가이드](docs/operations.ko.md)에서 지표와 복구 순서를 확인하거나
@@ -193,11 +194,11 @@ bin/etcdduet check --prometheus --max-lag-entries 100
 | `guard` | 이 노드의 etcd 를 띄워도 되는가. 상대가 어느 세대의 lead 인지 묻습니다 | 0 된다, 1 안 된다 |
 | `check [--json] [--max-lag-entries N]` | 읽기 전용 복제 상태 점검. `--prometheus` 출력도 지원합니다. | 0 정상, 1 이상 |
 | `status [--json]` | 역할, 세대, 지연, follow 까지 잰 표시 쓰기, 인증서 만료일, 옛 디렉터리 | 0 HEALTHY, 1 DEGRADED |
-| `verify [--keys-only] [--prefix P] [--hash] [--json]` | [최초 관측한 최신 리비전](docs/operations.ko.md#verify-lag)까지 복제된 뒤 같은 리비전에서 비교 | 0 일치, 1 차이 또는 지연, 2 확인 실패 |
+| `verify [--keys-only] [--prefix P] [--min-keys N] [--hash] [--json]` | [최초 관측한 최신 리비전](docs/operations.ko.md#verify-lag)까지 복제된 뒤 같은 리비전에서 비교 | 0 일치, 1 차이 또는 지연, 2 확인 실패 |
 | `switch` | 계획된 역할 교대. follow 에서 실행하면 그 노드가 lead 가 됩니다. 그다음 옛 lead 에서 `rejoin --yes` | 0 끝남, 1 거절 또는 중간에 멈춤 |
 | `promote --plan [--from-db]` | 이전 주 노드를 격리한 후 [승격 계획과 승인 절차](docs/recovery.ko.md)를 검토합니다 | 0 계획 생성, 1 거부 |
 | `rejoin [--yes] [--fresh]` | 이 노드를 새 디렉터리에서 상대의 follow 로 만듭니다. 옛 디렉터리는 남깁니다 | 0 합류, 1 바뀐 것 없음 |
-| `salvage [--dir D] [--json]` | 이 노드의 옛 디렉터리에서, 승격 시점 뒤에 쓰인 것을 나열합니다 | 0 |
+| `salvage [--dir D] [--since R] [--json]` | 이 노드의 옛 디렉터리에서, [그 디렉터리를 떠난 승격](docs/recovery.ko.md#이전-디렉터리에만-있는-쓰기) 뒤에 쓰인 것을 나열합니다 | 0 나열함, 1 판단할 수 없음 |
 | `backup [--to FILE] [--replace]` | 이 노드의 스냅샷을 뜨고 `etcdutl` 로 검사합니다 | 0 |
 | `verify-backup FILE [--restore-test]` | SHA-256을 오프라인으로 확인합니다. 선택 시 격리된 환경에서 복원 후 DB를 읽습니다. | 0 성공, 1 실패 |
 | `ctl [--peer] -- ARGS` | 이 노드(또는 상대)에서 root 로 `etcdctl ARGS` | etcdctl 의 것 |

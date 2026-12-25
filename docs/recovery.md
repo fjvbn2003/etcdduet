@@ -92,6 +92,26 @@ On the old lead, review `etcdduet rejoin` before `etcdduet rejoin --yes`.
 Keep the old generation and inspect `etcdduet salvage` before disposing of
 any data. Verify the new cluster has one voting lead and one learner.
 
+### What only an old directory holds
+
+`status` lists the old directories of a node. Run `salvage --dir DIRECTORY`
+for each one that was a lead's before you remove it. It lists the keys
+written after the revision at which a promotion left that directory's
+cluster behind. Each promotion adds this revision to the generation record,
+and later promotions and switches keep it.
+
+A directory left by a planned `switch` cannot be inspected this way, and
+neither can a learner's: `salvage` exits 1 because etcd does not start alone
+on them. `switch` moves the writes to the new lead before it removes the old
+one.
+
+Promotions made by an earlier version recorded only the latest one. For an
+older directory `salvage` then exits 1 and asks for `--since REVISION`. Use
+the revision that `promote` printed at the time ("keys as of revision"), or
+`--since 0` to list every key in the directory. A revision beyond the last
+one in the directory is refused, because it belongs to a later generation.
+A refusal does not mean that the directory is safe to delete.
+
 ## Podman user services
 
 For a running learner under a generated Quadlet, keep it running. Stopping

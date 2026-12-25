@@ -167,7 +167,12 @@ and buys the one thing a two-node pair cannot have otherwise: after a
 The current generation is recorded in two places: in the node's own
 `state.json` (what this node believes) and in the key `__etcdduet__/gen` of
 the keyspace (what the cluster says: generation, lead, since when, how it
-came to be, and for a promote the revision it was built from). The tool's
+came to be, and for a promote the revision it was built from). The record
+also carries `forks`, one entry per promote in the cluster's history: the
+cluster ID that was replaced, the generation made and the revision kept.
+`salvage` starts an old directory, reads its cluster ID and looks up the
+entry that replaced it, so a directory from several generations ago is
+compared with its own fork and not with the latest one. The tool's
 keys live under `__etcdduet__/`; `verify` compares them like any other key.
 
 ## guard: an old lead must not come back alone
