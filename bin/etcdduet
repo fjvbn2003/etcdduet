@@ -28,6 +28,7 @@ import concurrent.futures
 import hashlib
 import http.client
 import io
+import ipaddress
 import json
 import os
 import platform
@@ -57,6 +58,7 @@ KEY_GEN = KEYS + "gen"              # which generation this cluster is, and whic
 KEY_MARK = KEYS + "marker"          # written by `status` on the lead, read on the follow
 KEY_JOIN = KEYS + "join"            # written on the lead while a follow joins, to give the cluster something to commit
 KEY_SWITCH = KEYS + "switch"        # exists only while a `switch` is under way: where it is going
+KEY_EXPAND = KEYS + "expand"        # while an `expand` is under way: the three members and who is prepared; or that it was rolled back
 HOST_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,255}$")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
 BUMP = 1000000                      # how far `promote` moves the revision forward by default
@@ -323,7 +325,8 @@ class Node:
         return ["--log-opt", "max-size=50m", "--log-opt", "max-file=3"] if self._logdrv in ("json-file", "local") else []
 
     def endpoint(self, where):
-        return url("127.0.0.1", CPORT) if where == "local" else url(self.st["peer"], self.st["client_port"])
+        """`local`, `peer`, or `other`: the third member, which only a node that knows an `expand` has."""
+        return url("127.0.0.1", CPORT) if where == "local" else url(self.st[where], self.st["client_port"])
 
     def ctl_argv(self, where, argv, timeout, via=None):
         base = ["etcdctl", "--dial-timeout=3s", "--command-timeout=%ds" % timeout]
@@ -344,7 +347,7 @@ class Node:
         timeout = kw.get("timeout", 8)
         text = kw.get("text", False)
         request = ([] if text else ["-w", "json"]) + list(argv)
-        label = "this node" if where == "local" else "peer %s" % self.st["peer"]
+        label = "this node" if where == "local" else "%s %s" % ("peer" if where == "peer" else "member", self.st[where])
         for attempt in range(2):
             cmd = self.ctl_argv(where, request, timeout, kw.get("via"))
             try:
@@ -549,12 +552,15 @@ def try_facts(node, where, timeout=5):
         return None, e.msg
 
 
+def ask_all(fn, node, places, *rest, **kw):
+    """Ask several members at the same time, so the answers are close in time."""
+    with concurrent.futures.ThreadPoolExecutor(len(places)) as ex:
+        return [f.result() for f in [ex.submit(fn, node, where, *rest, **kw) for where in places]]
+
+
 def both(fn, node, *rest, **kw):
-    """Ask this node and the peer at the same time, so the two answers are close in time."""
-    with concurrent.futures.ThreadPoolExecutor(2) as ex:
-        a = ex.submit(fn, node, "local", *rest, **kw)
-        b = ex.submit(fn, node, "peer", *rest, **kw)
-        return a.result(), b.result()
+    """Ask this node and the peer at the same time."""
+    return tuple(ask_all(fn, node, ("local", "peer"), *rest, **kw))
 
 
 def get_key(node, where, key, timeout=5, via=None):
@@ -618,6 +624,41 @@ def fork_revision(forks, cluster_id, gen):
     return None
 
 
+def three_voters(rec):
+    """Did an `expand` complete in this cluster? Its last step writes the three addresses into the generation record."""
+    m = rec.get("members") if isinstance(rec, dict) else None
+    return isinstance(m, list) and len(m) == 3 and all(isinstance(x, str) for x in m)
+
+
+def expansion(node, where, cluster_id):
+    """The `expand` that is under way in this cluster, or {}. A record that a `promote` carried over from the
+    cluster before is not one."""
+    v = get_key(node, where, KEY_EXPAND)
+    if v is None:
+        return {}
+    try:
+        r = json.loads(v)
+        if isinstance(r, dict) and r.get("rolled_back"):
+            return {}
+        if (not isinstance(r, dict) or not isinstance(r.get("ready"), list)
+                or not all(isinstance(r.get(k), str) and r[k] for k in ("cluster", "lead", "follow", "other"))):
+            raise ValueError
+    except (ValueError, TypeError, RecursionError):
+        raise InvalidReply(where, "invalid record of an expansion (key %s)" % KEY_EXPAND)
+    return r if r["cluster"] == cluster_id else {}
+
+
+def had_two_learners(node, where, cluster_id):
+    """Is there a rolled back `expand` in this cluster's past? A new member replays the raft log, and etcd 3.7.4 ends
+    with a panic ("execute job failed") when that log holds a second learner and its own limit is one (e24)."""
+    v = get_key(node, where, KEY_EXPAND)
+    try:
+        r = json.loads(v or "{}")
+        return bool(r.get("rolled_back")) and r.get("cluster") == cluster_id
+    except (ValueError, AttributeError, RecursionError):
+        return True                 # a limit of two is safe either way
+
+
 def members(node, where, via=None):
     j = node.ctl(where, "member", "list", via=via)
     out = []
@@ -645,7 +686,13 @@ def size(n):
 def refresh(node, me, rec):
     """Remember what the running node just said about itself, for `guard` to read when nothing is running."""
     st, before = node.st, json.dumps(node.st, sort_keys=True)
-    if me["role"] in ("lead", "follow"):
+    if three_voters(rec) or (not me["learner"] and st.get("role") in ("third", "voter")):
+        # One of three voting members. Which of them leads is Raft's business and changes without this tool.
+        st["role"] = "voter"
+        rest = [m for m in rec.get("members") or [] if m not in (node.member(), st["peer"])]
+        if len(rest) == 1:
+            st["other"] = rest[0]
+    elif me["role"] in ("lead", "follow") and st.get("role") != "third":
         st["role"] = me["role"]
     st["cluster_id"] = me["cluster_id"]
     if rec.get("gen") and int(rec["gen"]) > int(st.get("gen", 0)):
@@ -663,12 +710,13 @@ def openssl(d, *argv):
         die("openssl %s failed: %s" % (argv[0], p.stderr.decode("utf-8", "replace").strip()[-400:]), 1)
 
 
-def make_certs(hosts, days, cluster):
+def make_certs(hosts, days, cluster, serial=""):
     """A private CA and three certificates, made with the host's openssl (OpenSSL or LibreSSL).
 
     node:   server and peer certificate of both nodes, valid for every --host
     root:   client certificate with CN root; etcd takes the CN as the user name, so its holder is root
     client: client certificate without a CN, for applications; they still log in with a user and password
+    serial tells the names of two CAs of one cluster apart (`secret --extend`): some TLS libraries look a CA up by name.
     The CA's private key is deleted with the working directory: nothing can be signed later.
     """
     if not shutil.which("openssl"):
@@ -694,7 +742,7 @@ def make_certs(hosts, days, cluster):
                 "client": "/O=etcdduet/OU=%s client" % cluster}
         openssl(d, "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "ca.key")
         openssl(d, "req", "-new", "-x509", "-key", "ca.key", "-sha256", "-days", str(days), "-config", "ca.cnf",
-                "-extensions", "v3_ca", "-subj", "/O=etcdduet/CN=etcdduet CA %s" % cluster, "-out", "ca.crt")
+                "-extensions", "v3_ca", "-subj", "/O=etcdduet/CN=etcdduet CA %s%s" % (cluster, serial), "-out", "ca.crt")
         for n in ("node", "root", "client"):
             with open(os.path.join(d, n + ".ext"), "w") as f:
                 f.write(ext[n])
@@ -715,6 +763,8 @@ def cmd_secret(args):
     for h in args.host:
         if not HOST_RE.match(h):
             die("--host %r is not a host name or address" % h)
+    if args.extend:
+        return extend_secret(args)
     if len(set(args.host)) < 2:
         die("give --host twice: the address of each server as the other one reaches it\n"
             "  (the certificates are valid for exactly these names; etcd checks them on every connection)")
@@ -736,6 +786,33 @@ def cmd_secret(args):
     return 0
 
 
+def extend_secret(args):
+    """A secret file for a third machine of an existing pair, whose CA key no longer exists.
+
+    A second CA signs one node certificate for the new machine. Its ca.crt holds both CAs, so the new machine
+    trusts the pair, and the pair trusts it once `expand` has given them the same ca.crt. Root's and the
+    applications' certificates and root's password stay what they are.
+    """
+    if len(args.host) != 1 or not args.out:
+        die("--extend FILE wants one --host, the third machine, and --out")
+    old = read_bundle(args.extend)
+    if args.host[0] in old["hosts"]:
+        die("the certificates in %s are valid for %s already. Use that file on the third machine." % (args.extend, args.host[0]), 1)
+    if os.path.lexists(args.out):
+        die("%s exists. Use a new path to keep the existing secret." % args.out, 1)
+    new = make_certs(args.host, args.days, old["cluster"], "-" + secrets.token_hex(4))
+    tls = dict(old["tls"], **{"ca.crt": old["tls"]["ca.crt"].rstrip("\n") + "\n" + new["ca.crt"],
+                              "node.crt": new["node.crt"], "node.key": new["node.key"]})
+    bundle = dict(old, created=now_utc(), hosts=args.host, days=args.days, tls=tls)
+    try:
+        write_private(args.out, json.dumps(bundle, indent=1, sort_keys=True) + "\n", exclusive=True)
+    except FileExistsError:
+        die("%s exists. Use a new path to keep the existing secret." % args.out, 1)
+    say("wrote %s (mode 0600): a certificate for %s, valid %d days, and a ca.crt that trusts it and the pair" % (args.out, args.host[0], args.days))
+    say("copy the file to all three servers: `expand --secret-file` reads its ca.crt on the two that exist, `up --role third` all of it")
+    return 0
+
+
 def read_bundle(path):
     try:
         mode = os.stat(path).st_mode & 0o777
@@ -745,17 +822,43 @@ def read_bundle(path):
         die("cannot read the secret file %s: %s" % (path, e))
     if mode & 0o077:
         die("the secret file %s is readable by others (mode %o); run chmod 600 on it" % (path, mode))
-    if b.get("etcdduet") != 1 or not all(n in (b.get("tls") or {}) for n in TLS_FILES):
+    if not isinstance(b, dict) or b.get("etcdduet") != 1 or not all(n in (b.get("tls") or {}) for n in TLS_FILES):
         die("%s is not a file written by `etcdduet secret`" % path)
     return b
 
 
+def certificates(text):
+    """The PEM blocks in a certificate file, in order."""
+    return re.findall("-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", text, re.S)
+
+
 def cert_end(path):
-    """notAfter of a certificate file as seconds since the epoch, or None."""
+    """notAfter of a certificate file as seconds since the epoch, or None. The earliest one in a ca.crt with several."""
     try:
-        return ssl.cert_time_to_seconds(ssl._ssl._test_decode_cert(path)["notAfter"])
+        first = ssl.cert_time_to_seconds(ssl._ssl._test_decode_cert(path)["notAfter"])
+        with open(path) as f:
+            count = len(certificates(f.read()))
+        if count < 2:
+            return first
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.load_verify_locations(path)
+        ends = [ssl.cert_time_to_seconds(c["notAfter"]) for c in ctx.get_ca_certs()]
+        return min([first] + ends) if len(ends) == count else None
     except Exception:           # a private helper of the ssl module; never fail a command over it
         return None
+
+
+def cert_covers(path, host):
+    """Is a certificate file valid for this address or name? False when that cannot be read."""
+    def same(x):
+        try:
+            return ipaddress.ip_address(x)
+        except ValueError:
+            return x.lower()
+    try:
+        return same(host) in [same(v) for _, v in ssl._ssl._test_decode_cert(path).get("subjectAltName", ())]
+    except Exception:           # as in cert_end
+        return False
 
 
 # ---------------------------------------------------------------- up
@@ -774,7 +877,8 @@ def setup(args):
     if args.host_user and (node.rt != "docker" or not (args.data or "").startswith("/") or os.geteuid() == 0):
         die("--host-user requires a non-root caller, Docker and an absolute --data host directory")
     b = read_bundle(args.secret_file)
-    missing = [h for h in (args.advertise, args.peer) if h not in b["hosts"]]
+    # The third machine's file can be made later and is then valid for that machine only (`secret --extend`).
+    missing = [h for h in (args.advertise,) + (() if args.role == "third" else (args.peer,)) if h not in b["hosts"]]
     if missing:
         die("the secret file's certificates are valid for %s, not for %s.\n"
             "  etcd checks the name on every connection. Make the secret with `etcdduet secret --host %s --host %s`."
@@ -791,6 +895,8 @@ def setup(args):
             opts[k] = json.loads(v)
         except ValueError:
             opts[k] = v
+    if args.role == "third":
+        opts["max-learners"] = max(2, opts.get("max-learners") if type(opts.get("max-learners")) is int else 0)
     if not args.dry_run:
         # A host directory that does not exist yet: Docker creates it, Podman 4.9.3 refuses to start the
         # container ("statfs ...: no such file or directory"). Create it here, readable by its owner only.
@@ -811,6 +917,8 @@ def setup(args):
                "had_follower": False, "when_peer_unreachable": args.when_peer_unreachable or "refuse"}
     if args.host_user:
         node.st["host_user"] = "%d:%d" % (os.geteuid(), os.getegid())
+    if args.other_probe:
+        node.st["other_probe"] = args.other_probe
     return node
 
 
@@ -904,11 +1012,47 @@ def wait_serving(node, wait):
 
     def answers():
         f = try_facts(node, "local", 3)[0]
-        if not f and node.st.get("role") == "follow":
+        if not f and node.st.get("role") in ("follow", "third"):
             nudge()
         return f
     f, el = wait_for(answers, wait, 0.2)
     return f, el, nudge.count
+
+
+def stop_point(name):
+    """For the tests: end here as a killed process would, without any cleanup. Scenario e24 names each point once."""
+    if os.environ.get("ETCDDUET_TEST_STOP_AT") == name:
+        sys.stderr.write("etcdduet: stopped at %s for a test\n" % name)
+        sys.stderr.flush()
+        os._exit(99)
+
+
+def third_may_join(node, lead, roster):
+    """Is the pair prepared for this machine as its third member? Returns the follow's address."""
+    st = node.st
+    want = expansion(node, "peer", lead["cluster_id"])
+    if want.get("other") != node.member() or want.get("lead") != st["peer"]:
+        die("the pair does not expect %s as its third member. Run `etcdduet expand --other %s` on the follow first." % (node.member(), node.member()), 1)
+    left = [m for m in (want["follow"], want["lead"]) if m not in want["ready"]]
+    if left:
+        die("not prepared yet: run `etcdduet expand --other %s --yes` on %s first" % (node.member(), left[0]), 1)
+    follow = [m for m in roster if m["peer_urls"] == [url(want["follow"], st["peer_port"])]]
+    if len(follow) != 1:
+        die("the pair's follow (%s) is not a member of this cluster. See `etcdduet expand` there." % want["follow"], 1)
+    st["other"] = want["follow"]
+    # Both of these connections are needed once this machine votes: without the one to the follow, the loss of the
+    # lead would leave two members that cannot elect anybody.
+    for who, probe in ((want["lead"], "peer_probe"), (want["follow"], "other_probe")):
+        cid = peer_port_probe(node, who=who, probe=probe)
+        if cid != lead["cluster_id"]:
+            die("this machine cannot confirm the peer port %d of %s (%s). All three machines need each other's peer port.\n"
+                "  Behind NAT, name the address to ask with --%s HOST:PORT." % (st["peer_port"], who,
+                "no answer" if not cid else "it answers as cluster " + cid, probe.replace("_", "-")), 1)
+    mine = st.get("etcd_options") or {}
+    differ = sorted(k for k in set(mine) | set(want.get("etcd_options") or {}) if mine.get(k) != (want.get("etcd_options") or {}).get(k))
+    if differ:
+        say("NOTE: --etcd-option differs from the lead's for: %s. Quota and compaction settings should be the same on all three." % ", ".join(differ))
+    return want["follow"]
 
 
 def join_as_learner(node, wait, how):
@@ -926,10 +1070,18 @@ def join_as_learner(node, wait, how):
         die("the peer's cluster was not created by etcdduet (key %s is missing)" % KEY_GEN, 1)
     my_url = url(st["advertise"], st["peer_port"])
     roster = members(node, "peer")
-    if len(roster) not in (1, 2) or sum(m["id"] == peer["member_id"] for m in roster) != 1:
+    if st["role"] != "third" and expansion(node, "peer", peer["cluster_id"]):
+        die("an expansion to three members is under way. Take it back first with `etcdduet expand --rollback` on %s." % st["peer"], 1)
+    if st["role"] != "third" and had_two_learners(node, "peer", peer["cluster_id"]):
+        opts = st.get("etcd_options") or {}
+        st["etcd_options"] = dict(opts, **{"max-learners": max(2, opts["max-learners"] if type(opts.get("max-learners")) is int else 0)})
+    others = []                 # the members besides the lead that have to stay: the follow, when this is the third machine
+    if st["role"] == "third":
+        others = [third_may_join(node, peer, roster)]
+    if len(roster) - len(others) not in (1, 2) or sum(m["id"] == peer["member_id"] for m in roster) != 1:
         die("unexpected cluster membership. Inspect both nodes before joining.", 1)
     for m in roster:
-        if m["id"] == peer["member_id"]:
+        if m["id"] == peer["member_id"] or m["peer_urls"] in [[url(o, st["peer_port"])] for o in others]:
             continue
         if not m["learner"]:
             die("the peer's cluster has a second voting member (%s). Finish or undo that first; see `etcdduet status`."
@@ -939,14 +1091,17 @@ def join_as_learner(node, wait, how):
         # A previous join by this exact member may have been interrupted.
         node.ctl("peer", "member", "remove", "%x" % m["id"])
     node.ctl("peer", "member", "add", node.member(), "--learner", "--peer-urls=" + my_url)
+    stop_point("join-added")
     target = facts(node, "peer")["raft_index"]
     d = node.new_dir(gen)
-    node.write_config(d, [st["peer"], node.member()], gen)
-    st.update(gen=gen, dir=d, dirs=st["dirs"] + [d], initialised=True, role="follow", cluster_id=peer["cluster_id"])
+    node.write_config(d, [st["peer"]] + others + [node.member()], gen)
+    st.update(gen=gen, dir=d, dirs=st["dirs"] + [d], initialised=True, role="third" if others else "follow", cluster_id=peer["cluster_id"])
     node.save()
+    stop_point("join-recorded")
     t0 = time.monotonic()
     node.stop(remove=True)
     node.start()
+    stop_point("join-started")
     last, nudge = [None], Nudge(node)
 
     def caught_up():
@@ -985,7 +1140,7 @@ def cmd_up(args):
             die("options differ from saved port mappings. Inspect state.json and review the maintenance procedure", 1)
         if args.host_user and st.get("host_user") != "%d:%d" % (os.geteuid(), os.getegid()):
             die("--host-user may only be chosen on first setup. Inspect data ownership before migration.", 1)
-        given = [o for o in ("role", "peer", "advertise", "secret_file", "data", "network", "publish", "etcd_option", "peer_probe") if getattr(args, o)]
+        given = [o for o in ("role", "peer", "advertise", "secret_file", "data", "network", "publish", "etcd_option", "peer_probe", "other_probe") if getattr(args, o)]
         if given and not args.dry_run:
             say("NOTE: this node is already set up; --%s %s ignored. Roles change with switch, promote and rejoin;"
                 % (", --".join(g.replace("_", "-") for g in given), "is" if len(given) == 1 else "are"))
@@ -1020,8 +1175,10 @@ def cmd_up(args):
             die("could not join the peer's cluster: %s" % e, 1)
         if not f:
             return 1
-        say("node up as follow (learner) of %s in %.0f ms; caught up to raft index %d, revision %d, %.0f ms after its container started"
-            % (st["peer"], (time.monotonic() - t0) * 1000, f["raft_index"], f["revision"], el * 1000))
+        say("node up as %s (learner) of %s in %.0f ms; caught up to raft index %d, revision %d, %.0f ms after its container started"
+            % ("third member" if st["role"] == "third" else "follow", st["peer"], (time.monotonic() - t0) * 1000, f["raft_index"], f["revision"], el * 1000))
+        if st["role"] == "third":
+            say("It does not vote yet. `etcdduet verify` here compares its copy with the lead's. Then run `etcdduet expand` on %s." % st["other"])
         return 0
     # A one-time exception must never be written to disk or picked up by systemd.
     ok, reason = guard(node, args.wait_peer, args.peer_fenced if isolated else None)
@@ -1029,12 +1186,14 @@ def cmd_up(args):
     if not ok:
         return 1
     node.start()
-    if st["role"] == "lead":
+    if st["role"] == "lead" and not st.get("expand"):
         f = wait_member(node, args.start_timeout, "lead")
         say("node up as lead in %.0f ms (%s)" % ((time.monotonic() - t0) * 1000, describe(f)))
         return 0
     f, el, _ = wait_serving(node, args.wait)
-    if f and f["role"] == "lead":
+    if f and st["role"] != "follow":            # the third machine, a voter, or a lead that an `expand` may have made one
+        note_role(node, f)
+    elif f and f["role"] == "lead":
         # Recorded as a follow, but its data directory is a lead's: its role was changed without etcdduet (or the
         # state file is from another time). It was let in under the rule for a follow; apply the rule for a lead.
         st.update(role="lead", had_follower=True)
@@ -1046,11 +1205,28 @@ def cmd_up(args):
             return 1
         say("NOTE: this node was recorded as a follow, but it is a lead; the record is corrected")
     if f:
-        say("node up as %s in %.0f ms (%s)" % (f["role"] if f["role"] != "voter" else "voting member", (time.monotonic() - t0) * 1000, describe(f)))
+        name = "third member" if st["role"] == "third" else f["role"] if f["role"] != "voter" else "voting member"
+        say("node up as %s in %.0f ms (%s)" % (name, (time.monotonic() - t0) * 1000, describe(f)))
         return 0
+    if st["role"] == "voter":
+        say("the container is started, but etcd does not answer after %g s. One of three voting members serves nothing\n"
+            "until it reaches a second one. Start another member. `promote` is not for this cluster." % args.wait)
+        return 1
     say("the container is started, but etcd does not answer after %g s. A learner that starts while its lead is\n"
-        "unreachable serves nothing until it hears from the lead. If the lead is gone for good: `etcdduet promote`." % args.wait)
+        "unreachable serves nothing until it hears from the lead. %s" % (args.wait, "See `etcdduet status` on the pair." if st["role"] == "third"
+                                                                         else "If the lead is gone for good: `etcdduet promote`."))
     return 1
+
+
+def note_role(node, f):
+    """Record what a node with a third member turned out to be: during and after an `expand`, who leads is open."""
+    try:
+        rec = gen_record(node, "local")
+        if f["role"] == "voter" and f["leader"] and expansion(node, "local", f["cluster_id"]):
+            node.st["role"] = "voter"           # another member leads, so this one is not the only one that votes
+        refresh(node, f, rec)
+    except EtcdError:
+        pass
 
 
 def cmd_settle(args):
@@ -1078,7 +1254,7 @@ def cmd_down(args):
 
 # ---------------------------------------------------------------- guard
 
-def peer_port_probe(node, timeout=3, strict=False):
+def peer_port_probe(node, timeout=3, strict=False, who=None, probe="peer_probe"):
     """Ask the peer's *peer* port which cluster it belongs to. Returns the cluster ID (hex) or None.
 
     A learner that was started while its lead is down serves no client at all, so its client port cannot say
@@ -1087,9 +1263,9 @@ def peer_port_probe(node, timeout=3, strict=False):
     address when the host reaches the peer's peer port at another address than the node does.
     """
     st = node.st
-    host, _, port = (st.get("peer_probe") or "").rpartition(":")
+    host, _, port = (st.get(probe) or "").rpartition(":")
     if not host:
-        host, port = st["peer"], st["peer_port"]
+        host, port = who or st["peer"], st["peer_port"]
     try:
         ctx = ssl.create_default_context(cafile=os.path.join(node.mnt, "ca.crt"))
         ctx.load_cert_chain(os.path.join(node.mnt, "node.crt"), os.path.join(node.mnt, "node.key"))
@@ -1119,6 +1295,8 @@ def guard(node, wait_peer=0, fence=None):
     st = node.st
     if not st.get("initialised"):
         return False, "this node was never set up; run `etcdduet up` with --role"
+    if st["role"] == "voter":
+        return True, "this node is one of several voting members: alone it accepts no write, so it may start"
 
     def ask():
         try:
@@ -1138,6 +1316,10 @@ def guard(node, wait_peer=0, fence=None):
         if isinstance(rec, InvalidReply):
             return False, str(rec)
         cid = None if peer else peer_port_probe(node)
+    if votes_with_others(node, peer, rec):
+        st["role"] = "voter"
+        node.save()
+        return True, "this cluster has more than one voting member now: alone this node accepts no write, so it may start"
     if peer is None:
         if cid and cid == st.get("cluster_id"):
             return True, ("the peer's etcd serves no client yet (%s), but its peer port answers and it is in this node's "
@@ -1145,7 +1327,7 @@ def guard(node, wait_peer=0, fence=None):
         if cid:
             return False, ("the peer's etcd serves no client yet (%s), and its peer port says it belongs to another cluster "
                            "(%s; this node: %s). Not starting. See `etcdduet status` on the peer" % (rec, cid, st.get("cluster_id")))
-        if st["role"] == "follow":
+        if st["role"] in ("follow", "third"):
             return True, "the peer is unreachable (%s). This node is a learner: alone it accepts no write, so it may start" % rec
         # A lead cannot infer that it never had a learner from a stale
         # status cache. Ignore legacy persistent startup overrides, too.
@@ -1159,6 +1341,14 @@ def guard(node, wait_peer=0, fence=None):
         return False, ("the peer leads generation %d (cluster %s) since %s; this node holds generation %d (cluster %s). "
                        "Starting it would bring back an old cluster next to the new one. Run `etcdduet rejoin` here"
                        % (pgen, peer["cluster_id"], rec.get("since", "?"), st.get("gen", 0), st.get("cluster_id", "?")))
+    if peer["role"] == "lead" and st["role"] == "third":
+        try:
+            listed = [url(st["advertise"], st["peer_port"])] in [m["peer_urls"] for m in members(node, "peer")]
+        except EtcdError as e:
+            return False, "the peer does not say who its members are (%s)" % e.msg
+        if not listed:
+            return False, ("this machine is not a member of the peer's cluster: the expansion was rolled back. For another try prepare "
+                           "both nodes with `etcdduet expand` and run `etcdduet rejoin --yes` here")
     if peer["role"] == "lead" and st["role"] == "lead":
         return False, ("the peer is a lead too (generation %d, cluster %s). Run `etcdduet rejoin` on the node whose "
                        "data you give up" % (pgen, peer["cluster_id"]))
@@ -1166,6 +1356,30 @@ def guard(node, wait_peer=0, fence=None):
                                     or pgen != st.get("gen") or rec.get("lead") != node.member()):
         return False, "the peer does not confirm the expected pair, leader and generation. Inspect both nodes."
     return True, "the peer answers as %s of generation %d; this node may start as %s" % (peer["role"], pgen, st["role"])
+
+
+def votes_with_others(node, peer, rec):
+    """Is this node, on record as a lead or as the third machine, a voting member among others by now?
+
+    `expand` runs on one node and cannot write into the state files of the other two. Their own data directory
+    knows the membership, so etcd itself keeps such a node from accepting writes alone. This is asked so that
+    the rule for a single voting member does not keep it down.
+    """
+    st = node.st
+    if peer:
+        if peer["cluster_id"] != st.get("cluster_id") or peer["learner"]:
+            return False
+        if three_voters(rec):
+            return True
+        try:
+            # The lead of a pair with a second voter: the promotion of the third one is still missing.
+            return bool(st["role"] == "lead" and st.get("expand") and expansion(node, "peer", peer["cluster_id"]))
+        except EtcdError:
+            return False
+    if st["role"] == "lead" and st.get("expand") and st.get("other"):
+        third = try_facts(node, "other", 3)[0]      # it can only vote when the follow votes, too
+        return bool(third and third["cluster_id"] == st.get("cluster_id") and not third["learner"])
+    return False
 
 
 def cmd_guard(args):
@@ -1264,6 +1478,53 @@ def follow_stalled(node, where, applied, timeout):
     return not wait_for(moved, timeout, 0.2)[0]
 
 
+def unreached(node, found, me, timeout=3):
+    """Which of the other voting members answer clients, but not on their peer port when this host asks.
+
+    Two members that only reach the leader look healthy until the leader is lost. Then they cannot elect anybody.
+    Each node can only see its own connections, so all three have to be asked.
+    """
+    sides = [side for side, f in sorted(found.items()) if f and me and f["cluster_id"] == me["cluster_id"]]
+    if not sides:
+        return []
+    with concurrent.futures.ThreadPoolExecutor(len(sides)) as ex:
+        asked = [ex.submit(peer_port_probe, node, timeout, who=node.st[side], probe=side + "_probe") for side in sides]
+        return [side for side, a in zip(sides, asked) if a.result() != me["cluster_id"]]
+
+
+def check_voters(node, args, up, faults, metrics):
+    """The rules for three voting members, applied to those that answered. Any one of them may lead."""
+    if not up:
+        return
+    if "local" in up:
+        metrics["local_lead"] = int(up["local"]["role"] == "lead")
+    if any(f["errors"] for f in up.values()):
+        faults.append("endpoint_error")
+    if len({f["cluster_id"] for f in up.values()}) != 1:
+        faults.append("cluster_mismatch")
+        return
+    if len({f["member_id"] for f in up.values()}) != len(up):
+        faults.append("node_identity")
+        return
+    if any(f["learner"] for f in up.values()):
+        faults.append("invalid_roles")
+    if len({(f["leader"], f["term"]) for f in up.values()}) != 1 or not any(f["leader"] for f in up.values()):
+        faults.append("leader_mismatch")
+    lag = max(f["raft_index"] for f in up.values()) - min(f["applied"] for f in up.values())
+    metrics["lag_entries"] = max(0, lag)
+    if args.max_lag_entries is not None and lag > args.max_lag_entries:
+        faults.append("lag_exceeded")
+    cut = unreached(node, {side: f for side, f in up.items() if side != "local"}, up.get("local"), args.timeout)
+    faults.extend(side + "_port_unreachable" for side in cut)
+    try:
+        got = node.ctl("local", "member", "list", via=node.name, timeout=args.timeout, grace=1)["members"]
+        ids = {int(m["ID"]) for m in got if not m.get("isLearner")}
+        if len(got) != 3 or len(ids) != 3 or not {f["member_id"] for f in up.values()} <= ids:
+            faults.append("membership_mismatch")
+    except (EtcdError, OSError, ValueError, TypeError, KeyError, AttributeError):
+        faults.append("membership_unavailable")
+
+
 def cmd_check(args):
     nodes = {"local": False, "peer": False}
     try:
@@ -1272,8 +1533,11 @@ def cmd_check(args):
             return check_result(args, nodes, ["state_unavailable"])
     except (OSError, ValueError, TypeError):
         return check_result(args, nodes, ["state_unavailable"])
-    me, peer = both(check_endpoint, node, args.timeout)
-    nodes.update(local=bool(me), peer=bool(peer))
+    three = node.st.get("role") == "voter" and bool(node.st.get("other"))
+    places = ("local", "peer") + (("other",) if three else ())
+    found = dict(zip(places, ask_all(check_endpoint, node, places, args.timeout)))
+    me, peer = found["local"], found["peer"]
+    nodes.update((side, bool(f)) for side, f in found.items())
     faults = [side + "_unavailable" for side, up in nodes.items() if not up]
     metrics = {}
     expiry = [cert_end(os.path.join(node.mnt, name)) for name in TLS_FILES if name.endswith(".crt")]
@@ -1283,7 +1547,9 @@ def cmd_check(args):
             faults.append("certificate_expiring")
     else:
         faults.append("certificate_unreadable")
-    if me and peer:
+    if three:
+        check_voters(node, args, {side: f for side, f in found.items() if f}, faults, metrics)
+    elif me and peer:
         metrics["local_lead"] = int(me["role"] == "lead")
         if me["errors"] or peer["errors"]:
             faults.append("endpoint_error")
@@ -1314,6 +1580,68 @@ def cmd_check(args):
     return check_result(args, nodes, faults, **metrics)
 
 
+def status_voters(node, args, me, why_me, peer, why_peer, rec):
+    """`status` of a cluster with more than one voting member: after `expand`, or while its last step runs."""
+    st = node.st
+    lines, faults = [], []
+    other, why_other = try_facts(node, "other") if st.get("other") else (None, "its address is not known here")
+
+    def row(label, value, good=True):
+        lines.append("%-34s %s%s" % (label, value, "" if good else "   <--"))
+        if not good:
+            faults.append(label)
+    row("this node", describe(me, rec) if me else "DOWN (%s)" % why_me, bool(me))
+    row("member %s" % st["peer"], describe(peer) if peer else "UNREACHABLE (%s)" % why_peer, bool(peer))
+    row("member %s" % st.get("other", "?"), describe(other) if other else "UNREACHABLE (%s)" % why_other, bool(other))
+    up = [f for f in (me, peer, other) if f]
+    votes = [f for f in up if not f["learner"]]
+    if len({f["cluster_id"] for f in up}) > 1:
+        row("clusters", "these members belong to different clusters: %s" % ", ".join(sorted({f["cluster_id"] for f in up})), False)
+    elif not three_voters(rec):
+        row("members", "the expansion to three voting members is not finished: run `etcdduet expand` here", False)
+    elif len(votes) == 3:
+        row("members", "three voting members")
+    elif len(votes) == 2:
+        row("members", "two of three voting members answer: the loss of one more stops writes", False)
+    else:
+        row("members", "%d of three voting members answers: no writes until a second one is back" % len(votes), False)
+    if len({(f["leader"], f["term"]) for f in up}) > 1 or not any(f["leader"] for f in up):
+        row("leader", "the members do not agree on one", False)
+    cut = unreached(node, {"peer": peer, "other": other}, me)
+    for side in cut:
+        row("peer port of %s" % st[side], "not reached from this host, although its client port answers. Members that cannot reach "
+            "each other cannot elect a leader%s" % (" (behind NAT: `etcdduet expand --other-probe HOST:PORT`)" if side == "other" else ""), False)
+    for f in up:
+        if f["errors"]:
+            row("etcd reports", "; ".join(f["errors"]), False)
+    ms = None
+    if me:
+        token = "%s %s" % (now_utc(), uuid.uuid4().hex)
+        t0 = time.monotonic()
+        try:
+            node.ctl("local", "put", "--", KEY_MARK, token)
+            ms = (time.monotonic() - t0) * 1000
+            row("a write", "was acknowledged after %.0f ms (one etcdctl call included)" % ms)
+        except EtcdError as e:
+            row("a write", "failed (%s)" % e.msg, False)
+    end = cert_end(os.path.join(node.mnt, "node.crt"))
+    if end:
+        days = int((end - time.time()) / 86400)
+        row("certificates", "valid until %s (%d days)" % (time.strftime("%Y-%m-%d", time.gmtime(end)), days), days > 30)
+    old = [d for d in st.get("dirs") or [] if d != st.get("dir")]
+    if old:
+        row("old data directories kept", "%s in %s" % (", ".join(old), st["data"]))
+    if args.json:
+        say(json.dumps({"this": me, "peer": peer, "other": other, "generation": rec.get("gen"),
+                        "behind": max(f["raft_index"] for f in up) - min(f["raft_index"] for f in up) if up else None,
+                        "canary_ms": round(ms, 1) if ms is not None else None, "healthy": not faults}))
+        return 1 if faults else 0
+    for line in lines:
+        say(line)
+    say("DEGRADED" if faults else "HEALTHY")
+    return 1 if faults else 0
+
+
 def cmd_status(args):
     node = Node(args)
     st = node.st
@@ -1339,11 +1667,14 @@ def cmd_status(args):
             rec_peer = gen_record(node, "peer")
     except EtcdError:
         pass
+    if me:
+        refresh(node, me, rec_me)
+    if st["role"] == "voter":
+        return status_voters(node, args, me, why_me, peer, why_peer, rec_me or rec_peer)
     out["this"], out["peer"] = me, peer
     row("this node", describe(me, rec_me) if me else "DOWN (%s)" % why_me, bool(me))
     row("peer", describe(peer, rec_peer) if peer else "UNREACHABLE (%s)" % why_peer, bool(peer))
     if me:
-        refresh(node, me, rec_me)
         out["generation"] = rec_me.get("gen")
     lead_w = follow_w = None
     if me and peer:
@@ -1354,7 +1685,9 @@ def cmd_status(args):
                             "whose data you give up and run `etcdduet rejoin` there" % (me["cluster_id"], peer["cluster_id"]), False)
         elif me["role"] == "voter" or peer["role"] == "voter":
             row("members", "TWO VOTING MEMBERS: a `switch` stopped half way. Either node failing now stops all writes. "
-                           "Run `etcdduet switch` on the node that is to lead", False)
+                           "Run `etcdduet switch` on the node that is to lead" if not st.get("expand") else
+                "TWO VOTING MEMBERS: an `expand` or a `switch` stopped half way. Either node failing now stops all writes. "
+                "Run `etcdduet expand` to see which, and finish it", False)
         elif me["role"] == "lead" and peer["role"] == "follow":
             lead_w, follow_w = "local", "peer"
         elif me["role"] == "follow" and peer["role"] == "lead":
@@ -1379,6 +1712,14 @@ def cmd_status(args):
                 if ms is not None else "not within %g s" % args.timeout, ms is not None)
         except EtcdError as e:
             row("canary", "failed (%s)" % e.msg, False)
+        if st.get("expand") or st["role"] == "third":
+            try:
+                want = expansion(node, lead_w, me["cluster_id"])
+                if want:
+                    row("an expansion is under way", "%s is to be the third member. `etcdduet expand` on %s names the next step"
+                        % (want["other"], want["follow"]))
+            except EtcdError as e:
+                row("expansion", "cannot be read (%s)" % e.msg, False)
     elif me and not peer and me["role"] == "lead":
         try:
             n = len(members(node, "local"))
@@ -1388,7 +1729,8 @@ def cmd_status(args):
             row("members", "cannot list (%s)" % e.msg, False)
     elif me and not peer and me["role"] == "follow":
         row("the lead", "is not reachable from here. This node answers serializable reads from its own copy, which is "
-                        "as old as its last contact; it accepts no write. If the lead is gone: `etcdduet promote`", False)
+                        "as old as its last contact; it accepts no write. " + ("Recover the pair first" if st["role"] == "third" else
+                        "If the lead is gone: `etcdduet promote`"), False)
     end = cert_end(os.path.join(node.mnt, "node.crt"))
     if end:
         days = int((end - time.time()) / 86400)
@@ -1767,6 +2109,49 @@ def confirm_transfer(node, me, peer, seconds, transfer_error):
         raise EtcdError("switch", "membership changed before removing the old lead. Inspect both nodes")
 
 
+def change_members(node, where, seconds, *argv):
+    """etcd refuses a membership change while the learner is behind, and for the first seconds after a member
+    connected ("unhealthy cluster"). Both pass by themselves."""
+    last = [""]
+
+    def once():
+        try:
+            node.ctl(where, *argv)
+            return True
+        except EtcdError as e:
+            last[0] = e.msg
+            if "in sync" in e.msg or "unhealthy cluster" in e.msg:
+                return False
+            raise
+    ok, _ = wait_for(once, seconds, 0.2)
+    if not ok:
+        raise EtcdError(where, "%s (still so after %g s)" % (last[0], seconds))
+
+
+def refuse_expanded(node, command, peer=None):
+    """`promote`, `switch` and `rejoin` are for one voting member and one learner."""
+    st = node.st
+    if st.get("role") == "voter":
+        me = try_facts(node, "local")[0] if node.running() else None
+        if me and me["learner"]:                # an `expand` recorded the role and stopped before the first promotion
+            st["role"] = "follow"
+            node.save()
+    if st.get("role") == "voter":
+        die("this node is one of three voting members. They elect a leader by themselves, and `%s` is not for them.\n"
+            "  With two of the three up, writes go on. See `etcdduet status` and docs/three-members.md." % command, 1)
+    if st.get("role") == "third" and command != "rejoin":
+        die("this is the third machine of an expansion, not one node of a pair; `%s` is not for it. See `etcdduet expand` on %s."
+            % (command, st.get("other") or st["peer"]), 1)
+    if peer and command == "rejoin":            # before anything is stopped
+        try:
+            if st.get("role") != "third" and expansion(node, "peer", peer["cluster_id"]):
+                die("an expansion to three members is under way. Finish it or take it back with `etcdduet expand --rollback`.", 1)
+            if three_voters(gen_record(node, "peer")):
+                die("the peer belongs to a cluster of three voting members. Start this node with `etcdduet up`; `rejoin` is for a pair.", 1)
+        except EtcdError as e:
+            die("cannot read the peer's records (%s)" % e, 1)
+
+
 def cmd_switch(args):
     """Make the node this runs on the lead, without losing a write.
 
@@ -1776,6 +2161,7 @@ def cmd_switch(args):
     """
     node = Node(args)
     st = node.st
+    refuse_expanded(node, "switch")
     if not node.running():
         die("container %s is not running; `switch` needs both nodes. If the lead is gone: `etcdduet promote`." % node.name, 1)
     try:
@@ -1794,28 +2180,15 @@ def cmd_switch(args):
         die(str(e), 1)
     node.check_switch_launch()
     leader_w = "local" if me["is_leader"] else "peer"
+    if st.get("expand") and expansion(node, leader_w, me["cluster_id"]):
+        die("an expansion to three members is under way. Finish it or take it back with `etcdduet expand --rollback`.", 1)
     rec = gen_record(node, leader_w)
     # a switch to this node that stopped half way has already written its generation
     gen = int(rec.get("gen") or st.get("gen") or 1) + (0 if rec.get("lead") == node.member() and rec.get("how") == "switch" else 1)
     t0 = time.monotonic()
 
     def patiently(what, *argv):
-        """etcd refuses a membership change while the learner is behind, and for the first seconds after a member
-        connected ("unhealthy cluster"). Both pass by themselves."""
-        last = [""]
-
-        def once():
-            try:
-                node.ctl(what, *argv)
-                return True
-            except EtcdError as e:
-                last[0] = e.msg
-                if "in sync" in e.msg or "unhealthy cluster" in e.msg:
-                    return False
-                raise
-        ok, _ = wait_for(once, args.timeout, 0.2)
-        if not ok:
-            raise EtcdError(what, "%s (still so after %g s)" % (last[0], args.timeout))
+        change_members(node, what, args.timeout, *argv)
     try:
         node.ctl(leader_w, "put", "--", KEY_SWITCH, json.dumps({"to": node.member(), "gen": gen, "since": now_utc()}))
         if me["learner"]:
@@ -2090,7 +2463,13 @@ def recovery_view(node, args):
 def cmd_promote(args):
     node = Node(args)
     st = node.st
+    refuse_expanded(node, "promote")
     require_peer_down(node)
+    if st.get("expand") and st.get("other"):
+        third = try_facts(node, "other", 3)[0]
+        if third and third["cluster_id"] == st.get("cluster_id") and not third["learner"]:
+            die("%s is a voting member of this cluster already. Bring this node back into contact with it instead." % st["other"], 1)
+        say("%s was being added as a third member. Keep it stopped: it cannot follow the new cluster as it is." % st["other"])
     view = recovery_view(node, args)
     pos = view["position"]
     say("Candidate %s (%s), peer %s, cluster %s generation %s" %
@@ -2194,6 +2573,7 @@ def cmd_rejoin(args):
     peer, why_peer = try_facts(node, "peer")
     if not peer:
         die("the peer is unreachable (%s); there is nothing to rejoin" % why_peer, 1)
+    refuse_expanded(node, "rejoin", peer)
     if peer["role"] != "lead":
         die("the peer is not a lead (it answers as %s). See `etcdduet status`" % peer["role"], 1)
     rec = gen_record(node, "peer")
@@ -2222,6 +2602,428 @@ def cmd_rejoin(args):
     say("REJOINED in %.0f ms: this node follows %s (generation %d); caught up to revision %d %.0f ms after its container started"
         % ((time.monotonic() - t0) * 1000, st["peer"], st["gen"], f["revision"], el * 1000))
     say("the old directory %s is kept in %s; `etcdduet salvage --dir %s` lists what only it holds" % (old, st["data"], old))
+    return 0
+
+
+# ---------------------------------------------------------------- expand: from the pair to three voting members
+
+STEPS = ("prepare the follow", "prepare the lead", "start the third machine as a learner", "make both learners voting members")
+
+
+def expand_stage(roles, listing, intent, peer_port):
+    """How far the expansion is, from the cluster's own membership. The records only add who is prepared.
+
+    Returns how many of the first three steps are finished, or a message about a membership that is none of these.
+    """
+    at = {}
+    for m in listing:
+        for u in m["peer_urls"]:
+            at[u] = m
+    lead, follow, other = [at.get(url(h, peer_port)) for h in roles]
+    if len(at) != len(listing) or len(listing) != len([m for m in (lead, follow, other) if m]):
+        return "the cluster has a member that is none of %s" % ", ".join(roles)
+    if not lead or not follow or lead["learner"]:
+        return "%s and %s are not the voting member and the learner of one cluster" % roles[:2]
+    if not follow["learner"]:
+        if not other:
+            return "there are two voting members and no third one: an unfinished `switch`. See `etcdduet status`"
+        return 3
+    if other:
+        return 3 if other["learner"] else "the third machine votes and the follow does not"
+    ready = intent.get("ready") or []
+    return 0 if roles[1] not in ready else 1 if roles[0] not in ready else 2
+
+
+def expand_roles(node, me, peer, intent, other):
+    """(lead, follow, third) of the expansion, seen from the lead or the follow."""
+    if intent:
+        return intent["lead"], intent["follow"], intent["other"]
+    pair = (node.member(), node.st["peer"])
+    return (pair if me["role"] == "lead" else pair[::-1]) + (other,)
+
+
+def third_ca(node, path, third):
+    """The ca.crt for this node when the third machine uses this secret file, as (text, does it differ, problem).
+
+    It keeps every CA this node trusts already: after a rollback the next try can come with another file.
+    """
+    b = read_bundle(path)
+    with open(os.path.join(node.mnt, "ca.crt")) as f:
+        mine = f.read()
+    have, new = certificates(mine), certificates(b["tls"]["ca.crt"])
+    # The pair's own CA is the first one: `secret --extend` appends.
+    if b.get("cluster") != node.st["cluster"] or third not in (b.get("hosts") or []) or not have or have[0] not in new:
+        return None, False, "%s was not made from this pair's secret file for %s" % (path, third)
+    add = [c for c in new if c not in have]
+    return (mine.rstrip("\n") + "\n" + "\n".join(add) + "\n" if add else mine), bool(add), ""
+
+
+def marked(node, side):
+    """One small write, the marker that `status` writes too. Returns the leader's last log index after it.
+
+    A learner whose peer connection is cut answers as before and lacks nothing until something is written
+    (docs/scenarios.md, e22). Its vote would stop all writes at once, so the copies have to show a new entry.
+    """
+    node.ctl(side, "put", "--", KEY_MARK, "%s %s" % (now_utc(), uuid.uuid4().hex))
+    return facts(node, side)["raft_index"]
+
+
+def caught_up(node, places, index, seconds):
+    """Wait until these members have applied everything the leader had when it was asked."""
+    waiting = set(places)
+
+    def done():
+        for where in sorted(waiting):
+            f = try_facts(node, where, 3)[0]
+            if f and f["applied"] >= index:
+                waiting.discard(where)
+        return not waiting
+    return wait_for(done, seconds, 0.2)[0]
+
+
+def expand_checks(node, args, me, peer, other, roles, leader, side, listing, stage):
+    """Everything that has to hold before the next step, as (good, text). Writes the marker key and nothing else."""
+    st = node.st
+    third = [("other", other)] if stage == 3 else []
+    named = [("local", me), ("peer", peer)] + third
+    out = []
+
+    def test(good, text, otherwise=None):
+        out.append((bool(good), text if good or not otherwise else otherwise))
+        return good
+    test(all(f for _, f in named), "%d members answer" % len(named), "%s does not answer from here" % roles[2])
+    up = [f for _, f in named if f]
+    test(len({f["cluster_id"] for f in up}) == 1 and len({f["member_id"] for f in up}) == len(up),
+         "they are different members of one cluster (%s)" % leader["cluster_id"], "they are not different members of one cluster")
+    test({f["member_id"] for f in up} <= {m["id"] for m in listing} and len(up) == len(listing),
+         "the member list has these and no other", "the member list and the members that answer do not match")
+    test(len({(f["leader"], f["term"]) for f in up}) == 1, "they agree on the leader", "they do not agree on one leader")
+    errors = sorted({e for f in up for e in f["errors"]})
+    test(not errors, "no member reports an error or an alarm", "etcd reports: %s" % "; ".join(errors))
+    versions = sorted({f["version"] for f in up})
+    test(len(versions) == 1, "all run etcd %s" % versions[0], "different etcd versions: %s" % ", ".join(versions))
+    rec = gen_record(node, side)
+    test(rec.get("lead") == roles[0] and rec.get("gen") and get_key(node, side, KEY_SWITCH) is None,
+         "generation %s is led by %s and no switch is under way" % (rec.get("gen"), roles[0]),
+         "the generation record names %s as the lead, or a switch is under way" % rec.get("lead"))
+    ends = [cert_end(os.path.join(node.mnt, n)) for n in TLS_FILES if n.endswith(".crt")]
+    test(all(ends) and min(ends) - time.time() > 30 * 86400, "this node's certificates are valid for more than 30 days",
+         "this node's certificates end within 30 days or cannot be read")
+    problem = ""
+    if args.secret_file:
+        _, differs, problem = third_ca(node, args.secret_file, roles[2])
+        if differs and stage >= 2:
+            problem = "%s is not the file this node was prepared with. Use that one, or --rollback and repeat the first two steps" % args.secret_file
+    test(not problem and (args.secret_file or cert_covers(os.path.join(node.mnt, "node.crt"), roles[2]) or roles[2] in (st.get("trusts") or [])),
+         "a certificate for %s is trusted here%s" % (roles[2], " after this step" if args.secret_file and stage < 2 else ""),
+         problem or "the pair's certificates are not valid for %s. Make a file with `etcdduet secret --extend FILE --host %s --out NEW` "
+         "and give it here with --secret-file NEW" % (roles[2], roles[2]))
+    if all(f for _, f in named):
+        behind = [w for w, f in named if f is not leader]
+        try:
+            index = marked(node, side)
+            test(caught_up(node, behind, index, args.wait), "a new write reached every copy, and each has all %d log entries of the leader" % index,
+                 "a copy is still behind the leader after %g s: it does not get what is written now" % args.wait)
+        except EtcdError as e:
+            test(False, "", "the leader accepts no write (%s)" % e.msg)
+    if stage == 3 and me is not leader:
+        cid = peer_port_probe(node, who=roles[2], probe="other_probe")
+        test(cid == leader["cluster_id"], "this machine reaches the peer port of %s" % roles[2],
+             "this machine does not reach the peer port of %s (behind NAT: --other-probe HOST:PORT)" % roles[2])
+    return out
+
+
+def cmd_expand(args):
+    """From one voting member and one learner to three voting members, one step per run and machine.
+
+    There is no command that reaches three machines, so each step runs where it changes something, and how far
+    things are is read from the cluster every time. That is also what makes it resumable. Only the last step cannot
+    be taken back, and it has an option of its own.
+    """
+    node = Node(args)
+    st = node.st
+    if args.other_probe:
+        st["other_probe"] = args.other_probe
+    if not node.running():
+        if args.yes and st.get("expand") and st["role"] in ("lead", "follow"):
+            restart_prepared(node, args)        # stopped between the stop and the start of its own step
+        else:
+            die("container %s is not running. Start it with `etcdduet up`." % node.name, 1)
+    (me, why_me), (peer, why_peer) = both(try_facts, node)
+    if not me:
+        die("this node does not answer: %s" % why_me, 1)
+    rec = gen_record(node, "local")
+    if three_voters(rec) and not me["learner"]:
+        node.save()                             # --other-probe can be given late
+        refresh(node, me, rec)
+        if args.rollback:
+            die("the expansion is finished; there is no way back", 1)
+        if expansion(node, "local", me["cluster_id"]):
+            node.ctl("local", "del", "--", KEY_EXPAND)
+        say("Done: this node is one of three voting members, and is recorded as one.")
+        return expand_advice(node, rec["members"])
+    if args.commit and not me["learner"] and (not peer or not st.get("other") or not try_facts(node, "other", 3)[0]):
+        # All three vote already and one is down. Only the note is missing, and two of three are enough to write it.
+        try:
+            intent, listing = expansion(node, "local", me["cluster_id"]), members(node, "local")
+        except EtcdError:
+            intent = {}                         # no leader: two voters and one of them is gone
+        if intent and len(listing) == 3 and not any(m["learner"] for m in listing):
+            roles = expand_roles(node, me, peer, intent, None)
+            expand_record(node, "local", roles, rec)
+            say("FINISHED: %s, %s and %s vote. One of them does not answer now. Start it with `etcdduet up` there." % roles)
+            return expand_advice(node, roles)
+    if not peer and args.rollback and me["is_leader"]:
+        # The follow was lost on the way. Without this the lead could not get back to a pair and take a new follow.
+        intent = expansion(node, "local", me["cluster_id"])
+        if intent:
+            return expand_rollback(node, "local", expand_roles(node, me, peer, intent, None), members(node, "local"))
+    if not peer:
+        die("the peer does not answer: %s" % why_peer, 1)
+    if me["cluster_id"] != peer["cluster_id"]:
+        die("the two nodes are in different clusters; see `etcdduet status`", 1)
+    if st["role"] == "third":
+        die("run this on the pair's follow (%s). This machine is the third one; see `etcdduet status`." % st.get("other"), 1)
+    # Only a member that votes can lead, so the third one has to be asked for that near the end of the last step only.
+    other = try_facts(node, "other", 3)[0] if st.get("other") and not me["learner"] else None
+    side, leader = next(((w, f) for w, f in (("local", me), ("peer", peer), ("other", other)) if f and f["is_leader"]), (None, None))
+    if not leader:
+        die("there is no leader now; see `etcdduet status` on each node", 1)
+    if st["role"] == "voter" and me["learner"]:
+        st["role"] = "follow"                   # recorded by a last step that stopped before it changed anything
+        node.save()
+    intent = expansion(node, side, me["cluster_id"])
+    if args.rollback and not intent and len(members(node, side)) == 2:
+        say("Nothing to take back: no expansion is under way.")
+        return 0
+    third = args.other or intent.get("other") or (st.get("expand") or {}).get("other")
+    if not third or not HOST_RE.match(third) or third in (node.member(), st["peer"]):
+        die("name the third machine with --other HOST, as the other two reach it")
+    if intent and intent["other"] != third:
+        die("an expansion to %s is under way. Take it back first with --rollback." % intent["other"], 1)
+    if not intent and {me["role"], peer["role"]} != {"lead", "follow"}:
+        die("this is not a pair of a lead and a follow; see `etcdduet status`", 1)
+    roles = expand_roles(node, me, peer, intent, third)
+    listing = members(node, side)
+    stage = expand_stage(roles, listing, intent, st["peer_port"])
+    if isinstance(stage, str):
+        die("nothing changed: " + stage, 1)
+    if args.rollback:
+        return expand_rollback(node, side, roles, listing)
+    st["other"] = third
+    other = other or (try_facts(node, "other", 3)[0] if stage == 3 else None)
+    here = "lead" if node.member() == roles[0] else "follow"
+
+    say("From a pair to three voting members: %s (lead), %s (follow), %s (third)" % roles)
+    where = (roles[1], roles[0], roles[2], roles[1])
+    for n, text in enumerate(STEPS):
+        say("  %s %d. on %s: %s%s" % ("[done]" if n < stage else "[next]" if n == stage else "[    ]", n + 1, where[n], text,
+                                      ". Until here `expand --rollback` takes everything back" if n == 2 else ". NO WAY BACK from here" if n == 3 else ""))
+    good = True
+    for fine, text in expand_checks(node, args, me, peer, other, roles, leader, side, listing, stage):
+        good = good and fine
+        say("  %s %s" % ("ok     " if fine else "REFUSED", text))
+    if not good:
+        say("Nothing changed. Every check has to pass first.")
+        return 1
+    if args.yes and stage < 2:
+        if here != ("follow", "lead")[stage]:
+            say("Nothing changed: the next step runs on %s." % where[stage])
+            return 1
+        return expand_prepare(node, args, side, roles, intent)
+    if args.commit and stage == 3:
+        if here != "follow":
+            say("Nothing changed: the last step runs on %s." % roles[1])
+            return 1
+        return expand_commit(node, args, roles)
+    if args.yes or args.commit:
+        say("Nothing changed: that is not the next step.")
+    again = "etcdduet expand --other %s" % third
+    if stage < 2 and here == ("follow", "lead")[stage]:
+        again += "".join(" %s %s" % (o, shlex.quote(v)) for o, v in (("--secret-file", args.secret_file), ("--other-probe", args.other_probe)) if v)
+    elif args.secret_file or st.get("trusts"):
+        again += " --secret-file FILE"
+    again += " --yes"
+    hint = ((again, "restarts the follow's etcd once"),
+            (again, "restarts the lead's etcd once: no writes until it is back"),
+            ("etcdduet up --role third --advertise %s --peer %s --secret-file FILE ..." % (third, roles[0]), "adds a learner; the lead does not wait for it"),
+            ("etcdduet expand --commit", "cannot be taken back"))[stage]
+    say("Next, on %s: %s   (%s)" % ((where[stage],) + hint))
+    return 1 if args.yes or args.commit else 0
+
+
+def expand_prepare(node, args, side, roles, intent):
+    """This node accepts two learners and trusts the third machine's certificate. Both are read at etcd's start only.
+
+    etcd allows one learner unless told otherwise, and every member checks a membership change against its own
+    setting, so all of them need it before the third machine is added. With two learners the second and the third
+    vote can follow each other at once, instead of leaving two voting members for as long as a copy takes.
+    """
+    st = node.st
+    if args.secret_file:
+        text, differs, problem = third_ca(node, args.secret_file, roles[2])
+        if problem:
+            die(problem, 1)
+        if differs:
+            st["expand"] = {}                   # a running etcd does not know the new CA: restart it again
+            node.save()
+            write_private(os.path.join(node.mnt, "ca.crt"), text)
+        st["trusts"] = sorted(set(st.get("trusts") or []) | {roles[2]})
+    process = recovery_process(node)
+    path = os.path.join(node.mnt, "etcd.json")
+    with open(path) as f:
+        cfg = json.load(f)
+    allowed = cfg.get("max-learners", 1)
+    if type(allowed) is not int or allowed < 2 or not st.get("expand"):
+        node.check_switch_launch()
+        cfg["max-learners"] = allowed if type(allowed) is int and allowed >= 2 else 2
+        write_private(path, json.dumps(cfg, indent=1, sort_keys=True) + "\n")
+        stop_point("prepare-written")
+        st["etcd_options"] = dict(st.get("etcd_options") or {}, **{"max-learners": cfg["max-learners"]})
+        # What runs now was started before the change. Another start of the container is the proof of the restart.
+        st["expand"] = {"other": roles[2], "before": [process[0], process[2]]}
+        st["had_follower"] = True
+    st["expand"]["other"] = roles[2]
+    node.save()
+    stop_point("prepare-recorded")
+    if [process[0], process[2]] == st["expand"].get("before"):
+        if process[3] == "true":
+            say("The settings are written. This container belongs to a systemd unit. Restart it and run the same command again:\n"
+                "  systemctl --user restart %s.service" % node.name)
+            return 1
+        ok, reason = guard(node)                # before the stop: a refusal must not leave this node down
+        if not ok:
+            die("this node would not be allowed to start again: %s" % reason, 1)
+        t0 = time.monotonic()
+        node.stop()
+        stop_point("prepare-stopped")
+        restart_prepared(node, args)
+        say("this node's etcd was down for up to %.0f ms" % ((time.monotonic() - t0) * 1000))
+    stop_point("prepare-started")
+    ready = [m for m in roles[:2] if m in (intent.get("ready") or []) or m == node.member()]
+    record = {"cluster": st["cluster_id"], "lead": roles[0], "follow": roles[1], "other": roles[2], "since": intent.get("since") or now_utc(),
+              "ready": ready, "etcd_options": st["etcd_options"] if node.member() == roles[0] else intent.get("etcd_options") or {}}
+    try:
+        node.ctl(side, "put", "--", KEY_EXPAND, json.dumps(record, sort_keys=True))
+    except EtcdError as e:
+        die("this node is prepared, but that could not be recorded: %s\n  Run the same command again." % e, 1)
+    left = [m for m in (roles[1], roles[0]) if m not in ready]
+    say("PREPARED: %s accepts a third member now. Next: `etcdduet expand` on %s." % (node.member(), left[0]) if left else
+        "PREPARED: both nodes accept a third member now. Next, on %s: `etcdduet up --role third --advertise %s --peer %s --secret-file FILE`"
+        % (roles[2], roles[2], roles[0]))
+    return 0
+
+
+def restart_prepared(node, args):
+    ok, reason = guard(node, 10)
+    if not ok:
+        die("this node is stopped and may not start: %s\n  Look at the peer, then run `etcdduet up` here." % reason, 1)
+    node.start()
+    if node.st["role"] == "lead":
+        wait_member(node, args.start_timeout, "lead")
+    elif not wait_serving(node, args.start_timeout)[0]:
+        die("this node was started and does not answer after %d s. See `etcdduet status`." % args.start_timeout, 1)
+
+
+def expand_commit(node, args, roles):
+    """The two promotions. Runs on the follow, which records its new role before it votes, as in `switch`.
+
+    From then on `guard` lets it start and `promote` refuses, also when it is stopped and nobody can be asked. The
+    lead stays the leader all the while. Between the two promotions two members have to answer for a write.
+    """
+    st = node.st
+
+    def leader():
+        places = ("local", "peer", "other")
+        for where, (f, _) in zip(places, ask_all(try_facts, node, places)):
+            if f and f["is_leader"]:
+                return where
+        raise EtcdError("expand", "no leader")
+    try:
+        me = facts(node, "local")
+        third = facts(node, "other")
+        st.update(role="voter", other=roles[2])
+        node.save()
+        stop_point("commit-recorded")
+        t0 = time.monotonic()
+        if me["learner"]:
+            try:
+                change_members(node, "peer", args.wait, "member", "promote", "%x" % me["member_id"])
+            except EtcdError as e:
+                if [m["learner"] for m in members(node, "peer") if m["id"] == me["member_id"]] == [True]:
+                    st["role"] = "follow"
+                    node.save()
+                    die("nothing changed: %s\n  The pair is as it was; run the same command again." % e, 1)
+                raise
+        t1 = time.monotonic()
+        stop_point("commit-two")
+        if third["learner"]:
+            change_members(node, leader(), args.wait, "member", "promote", "%x" % third["member_id"])
+        t2 = time.monotonic()
+        stop_point("commit-three")
+        where = leader()
+        listing = members(node, where)
+        if len(listing) != 3 or any(m["learner"] for m in listing):
+            raise EtcdError(where, "the member list does not show three voting members")
+        # etcd applies a membership change on every member by that member's own settings, and one that refuses it
+        # only logs that (docs/scenarios.md, e24). So each of the three is asked, not just the leader.
+        ids = {m["id"] for m in listing}
+
+        def same_list():
+            try:
+                return all({m["id"] for m in x} == ids and not any(m["learner"] for m in x)
+                           for x in ask_all(members, node, ("local", "peer", "other")))
+            except EtcdError:
+                return False
+        if not wait_for(same_list, args.wait, 0.2)[0]:
+            raise EtcdError(where, "not all three members list the same three voting members")
+        rec = gen_record(node, where)
+        expand_record(node, where, roles, rec)
+    except EtcdError as e:
+        die("expand stopped: %s\n  Until it is finished the loss of one node can stop writes. Keep all three up and run "
+            "`etcdduet expand --commit` here again." % e, 1)
+    say("EXPANDED in %.0f ms: %s, %s and %s vote. For %.0f ms there were two voting members." % (((t2 - t0) * 1000,) + tuple(roles) + ((t2 - t1) * 1000,)))
+    return expand_advice(node, roles)
+
+
+def expand_record(node, where, roles, rec):
+    """The cluster's own note that it has three voting members. `guard`, `status` and `rejoin` on each node read it."""
+    if not three_voters(rec):
+        extra = {"members": list(roles)}
+        if forks_of(rec):
+            extra["forks"] = forks_of(rec)
+        put_gen(node, where, int(rec.get("gen") or node.st["gen"]) + 1, rec.get("lead") or roles[0], "expand", extra)
+    stop_point("commit-noted")
+    node.ctl(where, "del", "--", KEY_EXPAND)
+    refresh(node, facts(node, "local"), gen_record(node, where))
+
+
+def expand_advice(node, roles):
+    port = node.st["client_port"]
+    say("Clients: give them all three endpoints: %s" % ",".join(url(h, port) for h in roles))
+    if node.st.get("trusts"):
+        say("and the new %s: the old one does not trust %s." % (os.path.join(node.mnt, "ca.crt"), roles[2]))
+    say("Run `etcdduet expand` once on each of the other two machines, so that they record it.")
+    return 0
+
+
+def expand_rollback(node, side, roles, listing):
+    """Back to the pair, as long as the follow does not vote."""
+    st = node.st
+    follow = url(roles[1], st["peer_port"])
+    if not all(m["learner"] for m in listing if m["peer_urls"] == [follow]):
+        die("the follow votes already; there is no way back. Finish with `etcdduet expand --commit` on %s." % roles[1], 1)
+    gone = [m for m in listing if m["peer_urls"] == [url(roles[2], st["peer_port"])]]
+    for m in gone:
+        change_members(node, side, 30, "member", "remove", "%x" % m["id"])
+    # Not deleted: a new follow has to know that the raft log holds two learners (had_two_learners).
+    node.ctl(side, "put", "--", KEY_EXPAND, json.dumps({"cluster": st["cluster_id"], "rolled_back": now_utc()}, sort_keys=True))
+    st.pop("other", None)
+    node.save()
+    say("ROLLED BACK: %s%s and %s are the pair they were." % ("%s was removed from the cluster and its etcd stops by itself. " % roles[2] if gone else "", roles[0], roles[1]))
+    say("The restarted etcd keeps max-learners 2%s. Neither changes how the pair works." % (" and trusts the certificate made for the third machine" if st.get("trusts") else ""))
+    if gone:
+        say("On %s run `etcdduet down`. Its data is kept; for another try use `etcdduet rejoin --yes` there after both nodes are prepared again." % roles[2])
     return 0
 
 
@@ -2704,11 +3506,13 @@ def main():
                    help="address or name of a server as the other one reaches it; give it once per server")
     p.add_argument("--days", type=int, default=3650, help="how long the certificates are valid (default 3650)")
     p.add_argument("--out", help="write the file here with mode 0600 (default: print it)")
+    p.add_argument("--extend", metavar="FILE", help="for `expand`: the pair's secret file; makes one more certificate, for one --host")
     p.set_defaults(fn=cmd_secret)
 
     p = sub.add_parser("up", help="start this node; the first time as lead or follow, later as whatever it was")
     node(p)
-    p.add_argument("--role", choices=["lead", "follow"], help="first start only: lead creates the cluster, follow joins the peer's as a learner")
+    p.add_argument("--role", choices=["lead", "follow", "third"], help="first start only: lead creates the cluster, follow joins the peer's as a "
+                                                                      "learner, third joins a pair that `expand` has prepared (--peer is the lead)")
     p.add_argument("--advertise", help="first start only: address or name at which the other server reaches this one")
     p.add_argument("--peer", help="first start only: the other server's address or name")
     p.add_argument("--secret-file", help="first start only: the file written by `etcdduet secret`")
@@ -2722,6 +3526,7 @@ def main():
     p.add_argument("--publish", action="append", help="first start only. Default: client and peer ports on 127.0.0.1. Repeat for both private mappings.")
     p.add_argument("--peer-probe", help="first start only: HOST:PORT at which this host reaches the peer's peer port, when that is "
                                         "not PEER:PEER-PORT (NAT, container networks); `guard` asks it")
+    p.add_argument("--other-probe", help="first start only, with --role third: the same for the pair's follow")
     p.add_argument("--etcd-option", action="append", help="one more etcd setting as NAME=VALUE, repeatable (configuration file names)")
     p.add_argument("--when-peer-unreachable", choices=["refuse", "start"],
                    help="one-time lead startup decision (default refuse)")
@@ -2802,6 +3607,20 @@ def main():
     p.add_argument("--wait", type=float, default=120, help="seconds to wait for the learner to catch up (default 120)")
     p.set_defaults(fn=cmd_rejoin)
 
+    p = sub.add_parser("expand", help="a third machine exists: turn the pair into three voting members, step by step; without --yes or --commit "
+                                      "it checks and shows the next step")
+    node(p)
+    p.add_argument("--other", metavar="HOST", help="the third machine's address or name, as the other two reach it")
+    p.add_argument("--secret-file", help="the file from `secret --extend`, when the pair's own certificates do not cover the third machine")
+    p.add_argument("--other-probe", metavar="HOST:PORT", help="where this host reaches the third machine's peer port, when not HOST:PEER-PORT")
+    act = p.add_mutually_exclusive_group()
+    act.add_argument("--yes", action="store_true", help="prepare this node: restarts its etcd once")
+    act.add_argument("--commit", action="store_true", help="on the follow, the last step: both learners vote. There is no way back")
+    act.add_argument("--rollback", action="store_true", help="before --commit: remove the third member again")
+    p.add_argument("--wait", type=float, default=30, help="seconds for the copies to catch up (default 30)")
+    p.add_argument("--start-timeout", type=int, default=120, help="seconds to wait for etcd to start (default 120)")
+    p.set_defaults(fn=cmd_expand)
+
     p = sub.add_parser("salvage", help="list what an old data directory of this node holds that was written after the promote")
     node(p)
     p.add_argument("--dir", help="the old directory (default: the most recent one)")
@@ -2869,6 +3688,8 @@ def main():
             ap.error("verify: --page must be positive, --limit nonnegative and --wait finite and nonnegative")
         if args.hash and (args.prefix or args.keys_only or args.min_keys):
             ap.error("verify: --hash covers all keys and values. Omit --prefix, --keys-only and --min-keys")
+    if args.cmd == "expand" and not 0 < args.wait <= 3600:
+        ap.error("expand: --wait must be positive and at most 3600 seconds")
     if args.cmd == "promote" and not 0 <= args.bump_revision < 2 ** 63:
         ap.error("--bump-revision must fit a nonnegative signed 64-bit integer")
     if args.cmd == "check" and not 1 <= args.timeout <= 999:
@@ -2877,7 +3698,7 @@ def main():
         ap.print_help()
         return 2
     try:
-        if args.cmd in ("up", "down", "quadlet", "status", "verify", "promote", "switch", "rejoin", "backup", "salvage", "settle", "guard") and not getattr(args, "dry_run", False):
+        if args.cmd in ("up", "down", "quadlet", "status", "verify", "promote", "switch", "rejoin", "expand", "backup", "salvage", "settle", "guard") and not getattr(args, "dry_run", False):
             key = args.name
             with operation_lock(key):
                 return args.fn(args)

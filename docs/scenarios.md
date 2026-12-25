@@ -21,7 +21,7 @@ will do: see [Test hosts](#test-hosts) and [Not measured](#not-measured).
 - Scenarios: [e00](#e00) [e01](#e01) [e02](#e02) [e03](#e03) [e04](#e04)
   [e05](#e05) [e06](#e06) [e07](#e07) [e08](#e08) [e09](#e09) [e10](#e10)
   [e11](#e11) [e12](#e12) [e14](#e14) [e15](#e15) [e16](#e16) [e19](#e19)
-  [e20](#e20) [e21](#e21) [e22](#e22) [e23](#e23)
+  [e20](#e20) [e21](#e21) [e22](#e22) [e23](#e23) [e24](#e24) [e25](#e25)
 - [Where the measurement differed from the plan](#plan)
 - [Where etcd differed from its documentation, or surprised](#upstream)
 - [Not measured](#not-measured)
@@ -54,6 +54,12 @@ timings are pessimistic by an unknown amount and vary between runs.
 | [run 0](../test/results/0.1.0-arm64-docker-run0-bridge-link.log) | 2026-12-10 20:28 | 143 passed, 0 failed | 1135 s | 3 / 3 | e08 e10 e11 |
 | [e15 with 1,000,000 keys](../test/results/0.1.0-arm64-docker-e15-1m.log) | 2026-12-10 21:42 | 8 passed, 0 failed | 334 s | 6 / 6 | none |
 | [e00](../test/results/0.1.0-arm64-docker-e00.log) | 2026-12-10 21:48 | exploration, no checks | not timed | 6 | |
+| [run 3](../test/results/0.1.0-arm64-docker-run3-expand.log), with e22 to e25 | 2026-12-25 11:33 | 279 passed, 0 failed | 2123 s | 12 / 51 | none |
+
+Run 3 was made after 0.1.0 with the changes listed as unreleased in the
+changelog, and with ten kills per round in e25. Each container had a memory
+limit of 512 MB. The numbers in the table below are from runs 1 and 2, those
+of e24 and e25 from run 3.
 
 Runs 1 and 2 are the same code, one right after the other. Run 0 is the same
 tool and the same scenarios on the rig as it was before
@@ -1025,6 +1031,123 @@ were nowhere else.
 The directory that the switch left cannot be started alone: its node was
 removed from that cluster. Its writes had moved to the new lead before that.
 
+<a id="e24"></a>
+
+## e24: from the pair to three voting members, interrupted at every step
+
+Added after 0.1.0, from run 3. [How to run an expansion](three-members.md) and
+[why it works this way](design.md#expand). A third container C joins the rig,
+on the link and on a network of its own. The process is ended with `_exit` at
+named points (`ETCDDUET_TEST_STOP_AT`), which skips every cleanup, and the
+same command is run again. A client writes 200 keys a second all the while.
+Lines are shortened here.
+
+First, what happens when only one node allows a second learner:
+
+```text
+ok    etcd as it is refuses a second learner: Error: etcdserver: too many learner members in cluster
+ok    with only the lead set to two, the lead lists the third member and the follow does not. The follow logged "error":"membership: too many learner members in cluster" and nothing else happened
+```
+
+- The follow was made a voting member after that. The two voters of one
+  cluster then had different member lists, and only that log line said so.
+  This is why `expand` prepares both nodes before it lets the third one in, and why
+  it asks all three for their list at the end.
+
+```text
+ok    check on b: exit 0, reasons: -, lag_entries 0
+ok    expand on b: exit 1, REFUSED a copy is still behind the leader after 3 s: it does not get what is written now
+...
+ok    expand on a: exit 0, ROLLED BACK: ...
+ok    a new follow with etcd's default limit of one learner ends with a panic: "failed to update; member unknown"
+ok    with the note, a new follow with an empty disk takes the place of the lost one, and status says HEALTHY
+...
+b stopped at prepare-stopped: its container is exited
+...
+ok    neither of them had to be restarted again
+...
+stopped between the two promotions: A is lead, B is voter, C is follow
+ok    promote on b: exit 1, etcdduet: this node is one of three voting members. ...
+ok    with the lead killed now, two voters are one too few: Error: etcdserver: request timed out
+ok    up on a: exit 0, guard: this cluster has more than one voting member now: alone this node accepts no write, so it may start
+...
+ok    no acknowledged write is missing. a: 0 of 10579 missing;b: 0 of 10579 missing;c: 0 of 10579 missing;
+ok    the cluster ID did not change
+ok    a key from before is on C at its old revision 4
+```
+
+- The follow is held back by a cut peer port, as in e22, so that it answers.
+  It is refused before anything was written since the cut, when `check` still
+  says HEALTHY, once more when it is behind, and once more at `--commit` with
+  a learner on C. An earlier version of `expand` compared log positions only.
+  It promoted the follow in that state, and all writes stopped.
+- The rollback on the lead runs with the follow killed. The new follow
+  replays a raft log that names two learners. The first of the two lines about
+  it shows what happens without the note that the rollback leaves.
+- `status` and `check` are shown a wrong address for C's peer port. The rig
+  cannot close one port between two containers.
+- The scenario goes all the way to a learner on C, rolls back, checks the
+  pair and starts again.
+- The client's longest gap was 18.7 s. That is the lead killed on purpose
+  between the two promotions, when nothing can be written without it, and
+  started again by the script.
+- Points covered: four in each of steps 1 and 2, three in step 3, four in the
+  last step. An interruption inside the start of a container is the case in
+  [Upgrade direct containers](operations.md#upgrade-direct-containers) and is
+  not covered here.
+
+<a id="e25"></a>
+
+## e25: three members, and what the loss of one, two or all does
+
+Also from run 3. The secret file was made for three hosts, so no second CA is
+involved. One expansion without interruption, one client writing one key
+after the other as fast as it can:
+
+| | |
+|---|---|
+| Step 2, the lead's restart: longest gap for the client | 2993 ms |
+| Steps 1 to 3: acknowledged / failed requests / missing on any of the three | 9362 / 35 / 0 |
+| Last step: whole / with two voting members | 225 ms / 152 ms |
+| Last step: acknowledged / failed requests / missing / longest gap | 2526 / 0 / 0 / 28.9 ms |
+
+A watch opened on A before the last step received a key written on C after
+it. A lease from before the expansion is on C with its key. A token from
+before the lead's restart is refused.
+
+**The leader is killed** with SIGKILL while one client writes one key at a
+time. It knows all three endpoints and goes to the next one after an error or
+its timeout. etcd's own settings are the defaults (heartbeat 100 ms, election
+timeout 1000 ms). The gap is between two acknowledged writes:
+
+| The client was connected to | Its timeout | Median | Range | Runs |
+|---|---|---|---|---|
+| the leader that was killed | 3 s | 1387 ms | 1106 to 1609 ms | 10 |
+| a member that stayed | 3 s | 3117 ms | 1043 to 3149 ms | 10 |
+| a member that stayed | 1 s | 1357 ms | 1111 to 1824 ms | 10 |
+
+- No acknowledged write was missing on the two members that stayed, in any of
+  the 30 runs.
+- In the second row the cluster was ready long before the client was. Its
+  open request had been passed on to the dead leader and nobody answered it,
+  so it waited for its own timeout in 7 of 10 runs. The third row is the same
+  with a shorter timeout.
+
+**Two of three are killed.** The third acknowledged 0 writes in 10 s and went
+on answering serializable reads. `promote` refused on it, and `promote
+--from-db` on one of the stopped ones. Writes were back 1584 ms after the
+start of one of the two, the start included.
+
+**All three are killed.** The first one alone does not serve (`up` says so and
+exits 1). With the second one started both serve, and the third joins. `verify`
+finds all three identical.
+
+A and C were killed and started once before they had recorded their new role.
+`guard` found out by asking and let both start.
+
+What this rig cannot show is the reason for a third machine with its own fast
+disk: all three members write to one SSD.
+
 <a id="rig"></a>
 
 ## A note on the rig: published ports and network disconnects
@@ -1106,7 +1229,13 @@ needs a check against the current source and the issue tracker first.
    serializable reads and status only (e01). Useful, and worth documenting.
 7. **"will panic" on a cluster ID mismatch** is not what 3.7.4 does between
    two one-member clusters that know each other's address (e08).
-8. Small things: `etcdctl user add` has no way to read a password from a
+8. **Members with different `max-learners` end up with different member
+   lists**, without an error to anybody (e24). The setting is checked again
+   when a change is applied, on each member for itself. The documentation
+   could say that it must be the same everywhere. A new member with the
+  default limit that replays such a log ends with a panic at the first entry
+  of the learner it had refused.
+9. Small things: `etcdctl user add` has no way to read a password from a
    file other than standard input with `--interactive=false`; `--count-only`
    needs `-w fields` to print anything; the JSON gateway ignores the
    certificate's common name and says so only in the error text; a setting
@@ -1133,11 +1262,14 @@ The timings in the original reports above remain the original measurements.
 | `make-mirror` in both directions | Not written | An addition to e14 |
 | Peer TLS with separate certificates per member, or with `peer-auto-tls` | One arrangement was built | Changes to `secret` |
 | Where etcd draws the line for promoting a learner ("90%") | e11 only shows a refusal and a success | A sweep over the lag |
+| Three members on three machines, with network latency and one slow disk | One host, one SSD (e24, e25) | Three machines, and the same scenarios |
+| `expand` with Podman or for a node under Quadlet | Docker only so far. The CI workflow runs the whole suite with Podman as well | A CI run, and `test/quadlet.sh` with a third node |
+| Replacing a lost member of three, and a machine lost for good between the two promotions | No command for either | A scenario with etcd's own procedure |
 | JWT tokens instead of simple tokens | Not set up by the tool | `--etcd-option` for the token settings, and e06 again |
 | Certificate renewal | No command for it in 0.1.0 | |
 | Restoring a `backup` into a pair | No command for it in 0.1.0 | |
 | An etcd upgrade of a pair | One image | Two image tags |
 | A pair left with two voters after one of them is lost for good | The repair (`--force-new-cluster` on a voter) is etcd's own and was not run | |
 | A database larger than about 180 MB, long compaction histories, quota alarms | The largest run is 1,000,000 small keys | |
-| A run on a host with nothing else running | Three to seven containers of other projects ran on the host during every run | The same commands on an idle machine |
+| A run on a host with nothing else running | Between 3 and 51 containers of other projects ran on the host at the start or end of a run | The same commands on an idle machine |
 | Why Docker Desktop cut a published port when another network was taken off the container | Worked around in the rig, not understood | |

@@ -64,7 +64,8 @@ left after an abrupt stop before cleaning up.
 
 ## Safety and review
 
-Keep exactly two service endpoints. A third host may observe a test.
+Keep exactly two service endpoints, except in `expand`, whose result is three
+voting members. A third host may otherwise only observe a test.
 A failed probe must never promote, replace, redirect or delete a writer.
 Show both refused and successful operations when changing recovery behavior.
 Cover a retry after interruption and preserve both originals on uncertainty.
@@ -113,15 +114,17 @@ make clean                # list runs, then use make clean RUN=<run-id>
 
 The scenarios start two etcd containers, three networks, two volumes
 and a link on 10.112.7.0/24. Ports 12379, 12380, 22379 and 22380
-are published on 127.0.0.1.
-`ETCDDUET_TEST_SUBNET`, `ETCDDUET_TEST_IP_A`, `ETCDDUET_TEST_IP_B`,
-`ETCDDUET_TEST_PORT_A` and `ETCDDUET_TEST_PORT_B` move the rig when these are
-taken. How long a full run took is in
+are published on 127.0.0.1. e24 and e25 add a third container with its own
+network and volume, and ports 42379 and 42380.
+`ETCDDUET_TEST_SUBNET`, `ETCDDUET_TEST_IP_A`, `_B` and `_C`, and
+`ETCDDUET_TEST_PORT_A`, `_B` and `_C` move the rig when these are taken.
+`E25_KILLS` sets how often e25 kills the leader in each of its three rounds
+(default 4). How long a full run took is in
 [docs/scenarios.md](docs/scenarios.md#test-hosts).
 
 | File | What it is |
 |---|---|
-| `test/scenarios.sh` | The scenarios e01 to e23 (e13, e17 and e18 are not in it; see [docs/scenarios.md](docs/scenarios.md#not-measured)). This is the test suite. |
+| `test/scenarios.sh` | The scenarios e01 to e25 (e13, e17 and e18 are not in it; see [docs/scenarios.md](docs/scenarios.md#not-measured)). This is the test suite. |
 | `test/lib.sh` | The rig: two nodes started with the real `etcdduet up`, and the link between them. |
 | `test/probe.py` | The application's side: a client of etcd's JSON gateway that counts what was acknowledged. |
 | `test/explore/e00.sh` | The exploration that settled how `promote` works. It uses plain etcd without TLS, on its own containers (`ed-x-*`) and network (10.112.9.0/24). |

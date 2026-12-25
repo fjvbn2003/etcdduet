@@ -7,7 +7,7 @@
 set -u
 cd "$(dirname "$0")/.." || exit 1
 # Check the whole selection before creating a sandbox or contacting the runtime.
-scenarios=(e01 e02 e03 e04 e05 e06 e07 e08 e09 e10 e11 e12 e14 e15 e16 e19 e20 e21 e22 e23)
+scenarios=(e01 e02 e03 e04 e05 e06 e07 e08 e09 e10 e11 e12 e14 e15 e16 e19 e20 e21 e22 e23 e24 e25)
 [ "$#" -gt 0 ] || set -- "${scenarios[@]}"
 for requested in "$@"; do
   found=0
@@ -850,9 +850,8 @@ sys.exit(json.load(sys.stdin)["reasons"] != [r for r in sys.argv[1:] if r != "-"
   else bad "check${*:+ $*} on $n: $report (rc=$rc)"; fi
 }
 
-e22() { echo "== e22 only the peer port is cut: both nodes still answer their clients"
-  local i n client_pid mac
-  fresh || return
+# own_peer_cert: B's etcd reads the certificate for its peer port from files of their own, for cut_peer_port.
+own_peer_cert() {
   Eb down >/dev/null || { bad "stop the follow"; return 1; }
   peer_cert node && python3 -c '
 import json, sys
@@ -861,6 +860,25 @@ c["peer-transport-security"].update({"cert-file": "/etc/etcdduet/peer.crt", "key
 json.dump(c, open(sys.argv[1], "w"))' "$WORK/conf-b/mount/etcd.json" || { bad "prepare the peer certificate"; return 1; }
   Eb up >/dev/null || { bad "start the follow"; return 1; }
   wait_healthy; same_index 10
+}
+# cut_peer_port: only B's peer port is cut. New peer connections are refused from here on. The open ones outlive a
+# network that was away for 30 s, so another container takes B's address for a moment: its kernel answers A's next
+# segment with a reset. It needs B's MAC address too. Docker derives that from the IP address, Podman does not, and
+# A still has the old one cached.
+cut_peer_port() {
+  local mac
+  peer_cert root
+  mac=$($CT container inspect -f "{{(index .NetworkSettings.Networks \"$RIG-link\").MacAddress}}" "$RIG-b")
+  $CT network disconnect "$RIG-link" "$RIG-b"
+  $CT run -d --name "$RIG-m" --network "$RIG-link" --ip "$IP_B" --mac-address "$mac" "$IMG" etcd >/dev/null || { bad "start the stand-in"; return 1; }
+  sleep 5; $CT rm -f "$RIG-m" >/dev/null; linkheal || return 1
+  sleep 2
+}
+
+e22() { echo "== e22 only the peer port is cut: both nodes still answer their clients"
+  local i n client_pid
+  fresh || return
+  own_peer_cert || return 1
   expect_check a 0 -
   $P load --node a --seconds 15 --prefix w: --rate 200 --out "$WORK/e22.ack" > "$WORK/e22.json" &
   client_pid=$!
@@ -868,15 +886,7 @@ json.dump(c, open(sys.argv[1], "w"))' "$WORK/conf-b/mount/etcd.json" || { bad "p
   wait "$client_pid"
   [ $n = 0 ] && ok "12 checks while a client wrote $(J e22 acked) keys: no false alarm" || bad "$n of 12 checks failed under load"
   same_index 30
-  # New peer connections are refused from here on. The open ones outlive a network that was away for 30 s, so
-  # another container takes B's address for a moment: its kernel answers A's next segment with a reset. It needs
-  # B's MAC address too. Docker derives that from the IP address, Podman does not, and A still has the old one cached.
-  peer_cert root
-  mac=$($CT container inspect -f "{{(index .NetworkSettings.Networks \"$RIG-link\").MacAddress}}" "$RIG-b")
-  $CT network disconnect "$RIG-link" "$RIG-b"
-  $CT run -d --name "$RIG-m" --network "$RIG-link" --ip "$IP_B" --mac-address "$mac" "$IMG" etcd >/dev/null || { bad "start the stand-in"; return 1; }
-  sleep 5; $CT rm -f "$RIG-m" >/dev/null; linkheal || return 1
-  sleep 2
+  cut_peer_port || return 1
   [ "$(role a)" = lead ] && [ "$(role b)" = follow ] && ok "both client ports answer, and the learner still names its leader (term $(sf b raftTerm), the lead's $(sf a raftTerm))" || bad "roles after the cut: A=$(role a), B=$(role b)"
   expect_check a 0 -
   echo "  (nothing was written since the cut: the follow lacks nothing, and check cannot see the cut)"
@@ -923,6 +933,276 @@ print(" ".join(base64.b64decode(json.loads(line)["key"]).decode() for line in sy
   out=$(Ea salvage --dir gen-3 --start-timeout 10 2>&1); rc=$?
   case "$rc $out" in "1 "*"did not start as a member"*"left by \`switch\`"*) ok "the directory that the switch left cannot be started alone, and salvage says so";; *) bad "salvage of the switched directory (rc=$rc): $out";; esac
   check "status says HEALTHY" Ea status
+}
+
+# ---- three members. The third machine is node c: on the link and on a network of its own.
+third_net() { local iso=""; [ "$CT" = docker ] || iso="--opt isolate=true"; $CT network create $iso "$RIG-lan-c" >/dev/null; }
+# expect NODE EXIT TEXT COMMAND...: this exit status, and this text in the output
+expect() {
+  local n=$1 want=$2 text=$3 out rc; shift 3
+  out=$("E$n" "$@" 2>&1); rc=$?
+  if [ "$rc" = "$want" ]; then case "$out" in *"$text"*) ok "$1 on $n: exit $rc, $(echo "$out" | grep -F -- "$text" | head -1 | sed 's/^ *//' | cut -c1-230)"; return 0;; esac; fi
+  bad "$* on $n: expected exit $want and '$text', got exit $rc"; echo "$out" | ind; return 1
+}
+# stopped NODE POINT COMMAND...: the command ends at this point as if it had been killed
+stopped() {
+  local n=$1 point=$2 rc; shift 2
+  ETCDDUET_TEST_STOP_AT=$point "E$n" "$@" >"$WORK/stopped.out" 2>&1; rc=$?
+  [ $rc = 99 ] && return 0
+  bad "$* on $n did not reach $point (exit $rc)"; ind < "$WORK/stopped.out"; return 1
+}
+leader3() { local n; for n in a b c; do [ "$(role $n)" = lead ] && { echo $n; return 0; }; done; return 1; }
+healthy3() { for _ in $(seq 60); do Ea status >/dev/null 2>&1 && return 0; sleep 0.5; done; echo "not healthy:"; Ea status; return 1; }
+# acks FILE PREFIX NODES: how many acknowledged writes each of these nodes lacks
+acks() {
+  local n pr total=0
+  for n in $3; do
+    pr=$($P present "$n" "$2" "$1" --retried) || { echo "node $n: $pr"; return 1; }
+    [ "$(echo "$pr" | jf missing)" = 0 ] || total=1
+    echo "$n: $(echo "$pr" | jf missing) of $(echo "$pr" | jf acked) missing"
+  done
+  return $total
+}
+load3() { rm -f "$WORK/stop"; $P load --nodes "$1" --prefix "$2" --seconds 900 --stop-file "$WORK/stop" --timeout 3 --rate 200 --out "$WORK/$3.ack" >"$WORK/$3.json" & LOAD=$!; }
+load3_stop() { : > "$WORK/stop"; wait "$LOAD"; rm -f "$WORK/stop"; }
+
+e24() { echo "== e24 from the pair to three voting members under load, interrupted at every step"
+  local out rc id cid point via before
+  echo "  -- why both nodes are prepared before the third machine is added"
+  fresh || return; third_net
+  out=$(q a member add x --learner "--peer-urls=https://$IP_C:2380" | line)
+  case "$out" in *"too many learner"*) ok "etcd as it is refuses a second learner: $out";; *) bad "second learner: $out";; esac
+  Ea down >/dev/null
+  python3 -c '
+import json, sys
+c = json.load(open(sys.argv[1])); c["max-learners"] = 2; json.dump(c, open(sys.argv[1], "w"))' "$WORK/conf-a/mount/etcd.json"
+  Ea up >/dev/null || { bad "restart the lead"; return 1; }
+  for _ in $(seq 40); do out=$(q a member add x --learner "--peer-urls=https://$IP_C:2380" | line); case "$out" in *unhealthy*) sleep 0.5;; *) break;; esac; done
+  sleep 1
+  out=$($CT logs "$RIG-b" 2>&1 | grep -o '"error":"membership: too many learner members in cluster"' | head -1)
+  id=$(member_id a "$IP_B"); q a member promote "$id" >/dev/null; sleep 1
+  rc="$(q a member list | grep -c "$IP_C") $(q b member list | grep -c "$IP_C")"
+  [ "$rc" = "1 0" ] && [ -n "$out" ] && ok "with only the lead set to two, the lead lists the third member and the follow does not. The follow logged $out and nothing else happened" || bad "member lists (lead, follow): $rc; log: $out"
+
+  echo "  -- refusals"
+  fresh || return; third_net
+  own_peer_cert || return 1
+  $E secret --extend "$WORK/secret" --host "$IP_C" --out "$WORK/secret-c" | ind
+  expect b 1 "not valid for $IP_C" expand --other "$IP_C"
+  expect a 1 "the next step runs on $IP_B" expand --other "$IP_C" --secret-file "$WORK/secret-c" --yes
+  out=$(node_up c third 2>&1); rc=$?
+  [ $rc = 1 ] && case "$out" in *"does not expect $IP_C"*) ok "the third machine cannot join an unprepared pair: $out";; *) false;; esac || bad "early join (rc=$rc): $out"
+  $E secret --host "$IP_A" --host "$IP_C" --out "$WORK/secret-x" >/dev/null
+  expect b 1 "was not made from this pair's secret file" expand --other "$IP_C" --secret-file "$WORK/secret-x"
+  expect b 0 "Nothing to take back" expand --rollback
+  cut_peer_port || return 1
+  expect_check b 0 -
+  expect b 1 "still behind the leader" expand --other "$IP_C" --secret-file "$WORK/secret-c" --yes --wait 3
+  echo "  (nothing had been written since the cut. \`check\` cannot see it then; \`expand\` writes its marker and waits for it)"
+  $P fill a 500 behind: >/dev/null
+  expect b 1 "still behind the leader" expand --other "$IP_C" --secret-file "$WORK/secret-c" --yes --wait 3
+  [ "$(q a get __etcdduet__/expand --count-only -w fields | sed -n 's/^"Count" : //p')" = 0 ] && ok "and nothing was changed" || bad "a refused step left a record"
+  peer_cert node; same_index 30
+
+  echo "  -- a learner on C, nobody writes, and the link of the follow is cut before the last step"
+  via="--other $IP_C --secret-file $WORK/secret-c --other-probe 127.0.0.1:$((PC + 1))"
+  for n in b a; do
+    # shellcheck disable=SC2086
+    expect $n 0 "PREPARED" expand $via --yes || return 1
+  done
+  node_up c third | sed -n 1p | ind
+  expect a 0 "an expansion is under way" status
+  same_index 30; cut_peer_port || return 1
+  expect b 1 "still behind the leader" expand --commit --wait 3
+  out=$(q a --command-timeout=5s put cut/1 v | line); [ "$out" = OK ] && ok "the lead goes on accepting writes" || bad "a write on the lead: $out"
+  peer_cert node; same_index 30
+
+  echo "  -- the follow is lost on the way: back to the pair from the lead, then another try with another file"
+  expect b 1 "an expansion to three members is under way" rejoin --yes --fresh
+  [ "$(state b)" = running ] && ok "and the follow was not stopped" || bad "B is $(state b)"
+  $CT kill -s KILL "$RIG-b" >/dev/null
+  expect a 0 "ROLLED BACK" expand --rollback
+  expect c 1 "is not a member of the peer's cluster" up
+  # The raft log holds two learners now, and a new member replays it. First without the note that the rollback leaves.
+  new_b() { $CT rm -f "$RIG-b" >/dev/null; reset_test_data b; rm -rf "$WORK/conf-b"; node_up b follow 2>&1; }
+  before=$(q a get __etcdduet__/expand --print-value-only | line); q a del __etcdduet__/expand >/dev/null
+  new_b >/dev/null
+  out=$($CT logs "$RIG-b" 2>&1 | grep -o '"level":"panic".*"msg":"[^"]*"' | sed 's/.*"msg"://' | head -1)
+  [ "$(state b)" = exited ] && [ -n "$out" ] && ok "a new follow with etcd's default limit of one learner ends with a panic: $out" || bad "expected a panic: B is $(state b)"
+  q a put __etcdduet__/expand "$before" >/dev/null
+  out=$(new_b); rc=$?
+  [ $rc = 0 ] && wait_healthy && ok "with the note, a new follow with an empty disk takes the place of the lost one, and status says HEALTHY" || { bad "a new follow after the rollback (rc=$rc)"; echo "$out" | ind; }
+  $E secret --extend "$WORK/secret" --host 192.0.2.44 --out "$WORK/secret-d" >/dev/null
+  expect b 0 "PREPARED" expand --other 192.0.2.44 --secret-file "$WORK/secret-d" --yes
+  rm -f "$WORK/secret-d" "$WORK/secret-x"
+  fresh || return; third_net
+
+  echo "  -- the steps, each stopped at every point as a killed process would, and run again. A client writes all the while"
+  cid=$(sf a header.cluster_id)
+  q a put mark/1 before >/dev/null; before=$(q a get mark/1 -w json | grep -v '^{"level"' | jf header.revision)
+  load3 a,b,c w: e24; sleep 1
+  for n in b a; do
+    for point in prepare-written prepare-recorded prepare-stopped prepare-started; do
+      # shellcheck disable=SC2086
+      stopped $n $point expand $via --yes || { load3_stop; return 1; }
+      echo "  $n stopped at $point: its container is $(state $n)"
+    done
+    # shellcheck disable=SC2086
+    expect $n 0 "PREPARED" expand $via --yes || { load3_stop; return 1; }
+  done
+  expect b 1 "an expansion to three members is under way" switch
+  ETCDDUET_TEST_STOP_AT=join-added node_up c third >"$WORK/stopped.out" 2>&1; rc=$?
+  [ $rc = 99 ] && ok "the third machine stopped after it was added to the member list; the lead goes on" || bad "join-added (rc=$rc)"
+  ETCDDUET_TEST_STOP_AT=join-recorded node_up c third >"$WORK/stopped.out" 2>&1; rc=$?
+  [ $rc = 99 ] && ok "the same command again removed that entry and made a new one, then stopped before its container" || bad "join-recorded (rc=$rc)"
+  expect c 0 "node up as third member" up || { load3_stop; return 1; }
+  stopped c join-started rejoin --yes --fresh
+  expect c 0 "this node answers as follow" settle
+  expect c 1 "this is the third machine of an expansion" promote --plan
+  for _ in $(seq 60); do Ec verify --wait 5 >/dev/null 2>&1 && break; sleep 0.5; done
+  expect c 0 "IDENTICAL" verify --wait 20
+  expect_check a 1 membership_mismatch
+  $CT pause "$RIG-c" >/dev/null
+  expect b 1 "$IP_C does not answer" expand --commit
+  $CT unpause "$RIG-c" >/dev/null
+
+  echo "  -- back to the pair, and forward again"
+  expect b 0 "ROLLED BACK" expand --rollback
+  wait_healthy && ok "status says HEALTHY: the pair is what it was" || bad "the pair after the rollback"
+  expect_check a 0 -
+  out=$($CT inspect -f '{{.State.StartedAt}}' "$RIG-a" "$RIG-b")
+  for n in b a; do expect $n 0 "PREPARED" expand --other "$IP_C" --yes; done
+  [ "$out" = "$($CT inspect -f '{{.State.StartedAt}}' "$RIG-a" "$RIG-b")" ] && ok "neither of them had to be restarted again" || bad "a second restart"
+  for _ in $(seq 30); do case "$(state c)" in exited|stopped) break;; esac; sleep 0.5; done
+  echo "  the third machine's container after the rollback: $(state c)"
+  expect c 0 "REJOINED" rejoin --yes || { load3_stop; return 1; }
+
+  echo "  -- the last step"
+  expect a 1 "the last step runs on $IP_B" expand --commit
+  stopped b commit-recorded expand --commit
+  [ "$(role b)" = follow ] && ok "stopped after it wrote its own new role: B is still a learner" || bad "B is $(role b)"
+  stopped b commit-two expand --commit
+  echo "  stopped between the two promotions: A is $(role a), B is $(role b), C is $(role c)"
+  expect a 1 "TWO VOTING MEMBERS" status
+  expect b 1 "expansion to three voting members is not finished" status
+  expect b 1 "one of three voting members" promote --plan
+  $CT kill -s KILL "$RIG-a" >/dev/null
+  out=$(q b --command-timeout=3s put x 1 | line); case "$out" in OK) bad "a write succeeded with one of two voters gone";; *) ok "with the lead killed now, two voters are one too few: $out";; esac
+  expect b 1 "the peer does not answer" expand --commit
+  expect a 0 "more than one voting member" up
+  stopped b commit-three expand --commit
+  $CT kill -s KILL "$RIG-c" >/dev/null
+  stopped b commit-noted expand --commit && ok "all three vote. With C killed before that was recorded, the same command still records it"
+  expect c 0 "more than one voting member" up
+  expect b 0 "is recorded as one" expand --commit
+  expect a 0 "is recorded as one" expand
+  expect c 0 "is recorded as one" expand
+  sleep 1; load3_stop
+  for n in a b c; do expect $n 0 "HEALTHY" status; expect_check $n 0 -; done
+  out=$(acks "$WORK/e24.ack" w: "a b c") && ok "no acknowledged write is missing. $(echo "$out" | tr '\n' ';')" || bad "acknowledged writes: $out"
+  echo "  the client: $(J e24 acked) acknowledged, $(J e24 errors) failed requests, longest gap $(J e24 max_gap_ms) ms (the lead was stopped and started several times and killed once, on purpose)"
+  [ "$cid" = "$(sf a header.cluster_id)" ] && [ "$(sf c header.cluster_id)" = "$cid" ] && ok "the cluster ID did not change" || bad "cluster ID"
+  out=$(q c get mark/1 -w json | grep -v '^{"level"' | python3 -c 'import json, sys; print(json.load(sys.stdin)["kvs"][0]["mod_revision"])')
+  [ -n "$out" ] && [ "$out" -le "$before" ] && ok "a key from before is on C at its old revision $out" || bad "revision of an old key: $out, was at most $before"
+  expect a 0 "IDENTICAL" verify --wait 20
+  expect c 0 "IDENTICAL" verify --wait 20
+  # The rig cannot close one port between two containers, so B is given a wrong address for C's peer port instead.
+  Eb expand --other-probe 127.0.0.1:1 >/dev/null
+  expect b 1 "not reached from this host" status
+  expect_check b 1 other_port_unreachable
+  Eb expand --other-probe "127.0.0.1:$((PC + 1))" >/dev/null; expect_check b 0 -
+  expect b 1 "there is no way back" expand --rollback
+  expect a 1 "one of three voting members" switch
+  expect a 1 "one of three voting members" rejoin --yes
+}
+
+e25() { echo "== e25 three members: the leader is lost, two are lost, all are lost"
+  local out rc i n l id watch_pid first kills=${E25_KILLS:-4} m t0 wait_s
+  rm -f "$WORK/secret"
+  $E secret --host "$IP_A" --host "$IP_B" --host "$IP_C" --out "$WORK/secret" >/dev/null && cp -p "$WORK/secret" "$WORK/secret-c" || { bad "secret"; return 1; }
+  fresh || { rm -f "$WORK/secret"; return 1; }; third_net
+  cp "$WORK/conf-a/mount/ca.crt" "$WORK/ca-before"
+  $P try a login --token-file "$WORK/token" >/dev/null
+  id=$($P try a grant --key lease/k --ttl 3600 --token-file "$WORK/token" | sed -n 's/^200 lease \([0-9a-f]*\) ttl.*/\1/p')
+  echo "  -- the whole way once without interruption, one client writing one key after the other as fast as it can"
+  $P load --node a --prefix w: --seconds 900 --stop-file "$WORK/stop" --out "$WORK/e25.ack" >"$WORK/e25.json" & LOAD=$!
+  sleep 2
+  for n in b a; do Eb expand --other "$IP_C" >/dev/null; out=$("E$n" expand --other "$IP_C" --other-probe "127.0.0.1:$((PC + 1))" --yes) || { bad "prepare $n"; echo "$out" | ind; load3_stop; return 1; }; echo "$out" | grep 'was down' | sed "s/^/  $n: /"; done
+  node_up c third | sed -n 1p | ind
+  sleep 2; load3_stop
+  echo "  the client during these three steps: $(J e25 acked) acknowledged, $(J e25 errors) failed requests, longest gap $(J e25 max_gap_ms) ms (the restart of the lead), median gap $(J e25 median_gap_ms) ms"
+  out=$(acks "$WORK/e25.ack" w: "a b c") && ok "no acknowledged write is missing. $(echo "$out" | tr '\n' ';')" || bad "acknowledged writes: $out"
+  out=$($P try a get --key mark/1 --token-file "$WORK/token"); case "$out" in 401*) ok "a token from before the lead's restart is refused; the client logs in again: $out";; *) bad "old token after the restart: $out";; esac
+  $P watch a mark/ --seconds 30 --first > "$WORK/watch.json" & watch_pid=$!
+  $P load --node a --prefix c: --seconds 900 --stop-file "$WORK/stop" --out "$WORK/e25c.ack" >"$WORK/e25c.json" & LOAD=$!
+  sleep 2; expect b 0 "EXPANDED" expand --commit; sleep 2; load3_stop
+  q c put mark/2 after >/dev/null; wait "$watch_pid"
+  [ "$(J watch events)" = 1 ] && ok "a watch opened on A before the last step got a key written on C after it" || bad "watch: $(cat "$WORK/watch.json")"
+  out=$(q c lease timetolive "$id" --keys | line); case "$out" in *"$id granted with TTL(3600s)"*lease/k*) ok "a lease and its key from before are on C: $out";; *) bad "lease: $out";; esac
+  echo "  the client during the last step: $(J e25c acked) acknowledged, $(J e25c errors) failed requests, longest gap $(J e25c max_gap_ms) ms, median gap $(J e25c median_gap_ms) ms"
+  [ "$(J e25c errors)" = 0 ] && ok "no request failed while the two learners became voting members" || bad "$(J e25c errors) failed requests"
+  out=$(acks "$WORK/e25c.ack" c: "a b c") && ok "no acknowledged write is missing. $(echo "$out" | tr '\n' ';')" || bad "acknowledged writes: $out"
+  cmp -s "$WORK/ca-before" "$WORK/conf-a/mount/ca.crt" && ok "the certificates were made for three machines from the start: ca.crt is unchanged" || bad "ca.crt changed"
+  expect c 1 "a cluster of three voting members" rejoin --yes
+  [ "$(state c)" = running ] && ok "and C, which does not know yet that it votes, was not stopped" || bad "C is $(state c)"
+  echo "  -- A and C do not know yet that they vote among three. They are killed and started again"
+  $CT kill -s KILL "$RIG-a" >/dev/null; expect a 0 "more than one voting member" up
+  $CT kill -s KILL "$RIG-c" >/dev/null; expect c 0 "more than one voting member" up
+  healthy3 || { bad "three members"; return 1; }
+
+  echo "  -- planned work on a member that does not lead"
+  l=$(leader3); case "$l" in a) n=c;; b) n=c;; c) n=a;; esac
+  $P load --nodes "$l" --prefix p: --seconds 900 --stop-file "$WORK/stop" --out "$WORK/p.ack" >"$WORK/p.json" & LOAD=$!
+  sleep 1; "E$n" down >/dev/null; sleep 1; "E$n" up >/dev/null; sleep 1; load3_stop; healthy3
+  [ "$(J p errors)" = 0 ] && ok "\`down\` and \`up\` on $n: $(J p acked) writes acknowledged on $l, none failed, longest gap $(J p max_gap_ms) ms" || bad "planned work: $(cat "$WORK/p.json")"
+
+  echo "  -- the leader is killed: how long do writes stop? One client with three endpoints, one write at a time"
+  for first in leader another another-1s; do
+    m=; wait_s=3; [ "$first" = another-1s ] && wait_s=1
+    for i in $(seq "$kills"); do
+      l=$(leader3) || { bad "no leader"; return 1; }
+      case "$l" in a) n=b,c,a;; b) n=c,a,b;; c) n=a,b,c;; esac
+      [ "$first" = leader ] && n=$l,${n%,"$l"}
+      $P load --nodes "$n" --prefix "k$first$i:" --seconds 8 --timeout "$wait_s" --out "$WORK/k.ack" >"$WORK/k.json" & LOAD=$!
+      sleep 3; $CT kill -s KILL "$RIG-$l" >/dev/null; wait "$LOAD"
+      m="$m $(J k max_gap_ms)"
+      out=$(acks "$WORK/k.ack" "k$first$i:" "$(echo "$n" | tr , '\n' | grep -v "$l" | tr '\n' ' ')") || bad "run $i: $out"
+      echo "  run $i: leader $l killed, client first at ${n%%,*}, now at $(J k last_node); $(J k acked) acknowledged, longest gap $(J k max_gap_ms) ms; new leader $(leader3)"
+      "E$l" up >"$WORK/up3.out" 2>&1 || { bad "restart $l"; ind < "$WORK/up3.out"; return 1; }
+      healthy3 || { bad "after run $i"; return 1; }
+    done
+    echo "  writes stopped, client connected to $([ "$first" = leader ] && echo "the leader that was killed" || echo "a member that stayed"), which gives up on a request after $wait_s s: $(python3 -c '
+import statistics, sys
+x = sorted(float(v) for v in sys.argv[1:])
+print("median %.0f ms, %.0f to %.0f ms, %d runs" % (statistics.median(x), x[0], x[-1], len(x)))' $m)"
+  done
+  [ "$FAIL" = "${_f0:-0}" ] && ok "no acknowledged write was missing on the two members that stayed, in $((kills * 3)) kills" || echo "  (see the failures above)"
+
+  echo "  -- two members are lost"
+  l=$(leader3); case "$l" in a) n="b c";; b) n="c a";; c) n="a b";; esac
+  # shellcheck disable=SC2086
+  set -- $n
+  $CT kill -s KILL "$RIG-$1" "$RIG-$2" >/dev/null
+  $P load --nodes "$l" --prefix two: --seconds 10 --timeout 3 --out "$WORK/two.ack" >"$WORK/two.json"
+  [ "$(J two acked)" = 0 ] && ok "$l is left alone: 0 writes acknowledged in 10 s ($(J two first_error))" || bad "$(J two acked) writes acknowledged by one of three"
+  out=$(q "$l" get --consistency=s "$K_GEN" | line); case "$out" in *'"members"'*) ok "it still answers serializable reads, from its own copy";; *) bad "serializable read: $out";; esac
+  expect "$l" 1 "one of three voting members" promote --plan
+  expect "$1" 1 "one of three voting members" promote --plan --from-db
+  "E$l" check --json | ind
+  t0=$(ms); expect "$1" 0 "node up as" up
+  for _ in $(seq 100); do [ "$(q "$1" --command-timeout=2s put two/1 v | line)" = OK ] && break; sleep 0.1; done
+  echo "  writes were back $(( $(ms) - t0 )) ms after the start of one of the two"
+  "E$2" up >/dev/null; healthy3 && ok "all three are back" || bad "after two were lost"
+
+  echo "  -- power loss: all three are killed"
+  $CT kill -s KILL "$RIG-a" "$RIG-b" "$RIG-c" >/dev/null
+  expect a 1 "until it reaches a second one" up --wait 5
+  expect b 0 "node up as" up
+  expect c 0 "node up as" up
+  healthy3 && ok "all three are back, without an order that matters" || bad "after the power loss"
+  expect a 0 "IDENTICAL" verify --wait 20
+  expect c 0 "IDENTICAL" verify --wait 20
+  rm -f "$WORK/secret" "$WORK/secret-c"
 }
 
 T_START=$(ms)

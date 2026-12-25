@@ -24,12 +24,13 @@ without. etcdduet makes that choice explicit:
 Nothing changes roles by itself. There is nobody who could decide: with two
 nodes, a node that cannot reach the other cannot tell "the other is dead"
 from "the wire is cut", and whatever rule it follows is wrong in one of the
-two cases. So a person decides, with one of three commands:
+two cases. So a person decides, with one of these commands:
 
 | Command | When | Loses writes? |
 |---|---|---|
 | `switch` | both nodes are up; planned work on the lead's server | no |
 | [Operator-confirmed promotion](recovery.md) | the lead is gone; run on the follow | whatever the lead acknowledged and the follow had not received yet |
+| `expand --commit` | a third machine is there and in sync; the last such decision | no |
 | `rejoin --yes` | a node comes back after the other was promoted | that node's own copy is set aside, not deleted |
 
 ## What was explored first (e00)
@@ -404,6 +405,96 @@ The remaining member's directory can be started with etcd's own
 `--force-new-cluster` (here the member is a voter, so the e00 panic does not
 apply). This was **not measured**.
 
+<a id="expand"></a>
+
+## expand: the way to three voting members
+
+[How to run it](three-members.md). Why it works the way it does:
+
+**The cluster stays the same one.** etcd can change its members while it
+runs, so there is no snapshot and no new cluster. The lead keeps leading, the
+cluster ID, the revisions, leases, users and open watches stay (e25).
+
+**One command per step and machine, and a plan by default.** The tool has no
+way to reach another host, and giving it one (SSH keys, an agent) would be a
+bigger change than the task. A document with a check alone was the other
+choice. It would leave the operator to type `member promote` with the right
+ID at the right moment, and to know what a killed terminal left behind. So
+the command does each step after the same checks that the plan shows, and
+reads how far things are from the member list every time. That is what makes
+it resumable: there is no progress file that could be wrong.
+
+**Two learners at once, then two votes in a row.** etcd allows one learner
+by default. Within that limit the follow would have to vote before the third
+machine is added, and the cluster would have two voting members, the fragile
+state this tool exists to avoid, for as long as the third machine copies the
+database. With `max-learners: 2` both copies are complete before the first
+of them votes. In e25 there were two voting members for a fraction of a
+second. The price is one restart of each etcd, because the setting is read at
+the start. The lead's restart stops writes for a few seconds, at a moment the
+operator chooses.
+
+**Both nodes must have the setting before the third machine is added.** e24
+shows why. With only the lead set to two, etcd accepts the second learner,
+the lead lists it, and the follow does not: it checked the same change
+against its own limit, logged "too many learner members in cluster" and went
+on without the new member in its list. Promoted afterwards, it was a voter
+that did not know the third member. So `expand` prepares the follow first,
+then the lead, takes a new start of each container as the proof, and refuses
+the third machine until both are recorded. After the last promotion it asks
+each of the three for its list, not just the leader.
+
+**Checks before every step.** All members answer and are the ones in the
+member list, they agree on leader and term, there is no alarm, one etcd
+version, and each copy has applied an entry that is written during the check
+and everything before it. etcd's own check before a promotion accepts a
+learner that is nearly in sync. This one does not. Comparing log positions
+alone is not enough: a learner whose peer connection was cut keeps answering
+and, on an idle cluster, lacks nothing. etcd accepts its promotion as well,
+because the lead alone is still the quorum for it, and from the next write on
+two voters are needed and one of them is not reached. All writes stop. So the
+check writes the marker key and waits for it on every copy (e24). Before the last step the follow and the third
+machine have also reached each other's peer port. Learners do not depend on
+that connection, and two voters without it could not elect anybody after the
+loss of the lead. For the same reason `status` and `check` go on asking that
+port after the expansion.
+
+**The point of no return is the first promotion**, and it has a flag of its
+own (`--commit`). Everything before it can be removed (`--rollback`). etcd
+could remove a voter again, but a pair with a half-known history of votes is
+worse than finishing. The lead can roll back without the follow, because a
+pair that lost its follow in the middle would otherwise be stuck: `rejoin`
+and a new follow's `up` refuse while an expansion is under way.
+
+A rollback leaves a note in the cluster instead of deleting the record. The
+raft log still says that there were two learners. A new member replays that
+log, and with etcd's default limit of one it refuses the second learner,
+then meets that learner's own entry and ends with a panic ("failed to update;
+member unknown", e24). `up` and `rejoin` read the note and give the new member
+a limit of two.
+
+**The node that gets the vote writes that down first**, as in `switch`. The
+last step runs on the follow, which records the role `voter` in its state
+file and then promotes itself. `promote --from-db` works on a stopped node
+that nobody can be asked about, and would otherwise build a second cluster
+from one of three members. If etcd refuses the promotion, or the command
+finds the node still a learner, the role is set back.
+
+**Who may start.** One of three voters accepts nothing alone, so `guard` lets
+a recorded voter start without asking. The lead and the third machine are not
+written to by the last step and still have their old role on record. A lead
+that asks its peer or the third machine and finds that they vote in its own
+cluster takes the new role over. The same holds between the two promotions,
+where the lead's start is what brings writes back (e24). The rule for a single
+voter is unchanged: without an answer it does not start.
+
+**Certificates.** The CA's key was deleted when the pair was made. A third
+certificate therefore needs a second CA (`secret --extend`), and `ca.crt`
+becomes a file with both. The pair's certificates stay, so clients with the
+old file go on working with the first two members. Whether a
+running etcd would notice a changed CA file was not tested. The restart above
+makes it unnecessary to know.
+
 ## What a single member with periodic snapshots would give
 
 The comparison the design must win is against the simplest thing: one etcd
@@ -421,7 +512,8 @@ as e13): its loss is the snapshot interval by construction.
 
 ## What etcdduet is not
 
-- **Not a quorum.** Nothing here makes two nodes behave like three.
+- **Not a quorum.** Nothing here makes two nodes behave like three. With a
+  third machine, [`expand`](#expand) makes three.
 - **Not automatic failover**, and not a way to get it for something else.
   Patroni, for example, needs its etcd to stay available when one server
   dies in order to fail PostgreSQL over. With etcdduet, losing server 1 means

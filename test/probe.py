@@ -21,6 +21,7 @@ import time
 
 WORK = os.environ.get("ETCDDUET_TEST_DIR", ".work")
 PORTS = {"a": int(os.environ.get("ETCDDUET_TEST_PORT_A", 12379)), "b": int(os.environ.get("ETCDDUET_TEST_PORT_B", 22379)),
+         "c": int(os.environ.get("ETCDDUET_TEST_PORT_C", 42379)),
          "m": int(os.environ.get("ETCDDUET_TEST_PORT_M", 32379))}
 
 
@@ -144,8 +145,10 @@ def stats(xs):
 
 def cmd_load(a):
     """Write PREFIX0, PREFIX1, ... one at a time for some seconds. A write counts as acknowledged when the gateway
-    answered 200; its key, revision and time go to --out. With --follow a refused write is retried on the other node."""
-    api = Api(a.node, a.timeout)
+    answered 200; its key, revision and time go to --out. With --follow a refused write is retried on the other node.
+    With --nodes a,b,c it goes to the next of these, as a client with three endpoints does; the first is where it starts."""
+    nodes = a.nodes.split(",") if a.nodes else ["a", "b"] if a.follow else [a.node]
+    api = Api(nodes[0] if a.nodes else a.node, a.timeout)
     api.login_any()
     acked, errors, first_error, refused, gaps, moved = 0, 0, "", 0, [], []
     first_err_at = last_ack_at = None
@@ -153,7 +156,7 @@ def cmd_load(a):
     t_start = last = time.time()
     i = 0
     with open(a.out, "w") as f:
-        while time.time() < t_end:
+        while time.time() < t_end and not (a.stop_file and os.path.exists(a.stop_file)):
             key = "%s%d" % (a.prefix, i)
             st, j = api.call("/v3/kv/put", {"key": b64(key), "value": b64(str(i).ljust(a.value_size, "x"))})
             now = time.time()
@@ -170,9 +173,9 @@ def cmd_load(a):
                     first_error, first_err_at = "%s %s" % (st, j), round(now - t_start, 2)
                 if "auth token" in str(j) or st == 401:
                     api.login_any()
-                elif a.follow:
+                elif len(nodes) > 1:
                     api.close()
-                    api = Api("b" if api.node == "a" else "a", a.timeout)
+                    api = Api(nodes[(nodes.index(api.node) + 1) % len(nodes)], a.timeout)
                     api.login_any()
                     moved.append(round(now - t_start, 2))
                     time.sleep(0.02)
@@ -227,7 +230,8 @@ def cmd_present(a):
         acked = read_receipts(a.ackfile, a.prefix)
     except (ValueError, OSError) as e:
         sys.exit("probe present: %s" % e)
-    if any(k in have and have[k] != revision for k, revision, _ in acked):
+    # A client that moved on after a timeout can have written the key twice: the first request was applied late.
+    if any(k in have and (have[k] < revision if getattr(a, "retried", False) else have[k] != revision) for k, revision, _ in acked):
         sys.exit("probe present: an acknowledged key has a different revision")
     missing = [k for k, _, _ in acked if k not in have]
     last_present = max([float(t) for k, _, t in acked if k in have] or [0])
@@ -415,7 +419,8 @@ def cmd_try(a):
 
 
 def cmd_watch(a):
-    """Open a watch on KEY from --rev through the gateway and print what arrives for some seconds."""
+    """Open a watch on KEY from --rev through the gateway and print what arrives for some seconds.
+    After a second of silence nothing more is read. With --first it waits all the time for one event and ends with it."""
     api = Api(a.node, a.seconds + 2)
     st, j = api.login_any()
     h = {"Content-Type": "application/json", "Authorization": api.token or ""}
@@ -424,7 +429,7 @@ def cmd_watch(a):
         body["create_request"]["start_revision"] = str(a.rev)
     events, lines, t0, end = 0, [], time.time(), "open until the time was up"
     try:
-        c = http.client.HTTPSConnection("127.0.0.1", PORTS[a.node], context=api.ctx, timeout=1)
+        c = http.client.HTTPSConnection("127.0.0.1", PORTS[a.node], context=api.ctx, timeout=a.seconds if a.first else 1)
         c.request("POST", "/v3/watch", json.dumps(body), h)
         r = c.getresponse()
         while time.time() - t0 < a.seconds:
@@ -453,6 +458,9 @@ def cmd_watch(a):
             events += len(ev)
             if ev and len(lines) < 6:
                 lines.append("events up to revision %s" % ev[-1]["kv"]["mod_revision"])
+            if ev and a.first:
+                end = "ended after the first event"
+                break
     except (OSError, http.client.HTTPException) as e:
         end = "failed: %s: %s" % (type(e).__name__, e)
     print(json.dumps({"events": events, "messages": lines[:8], "end": end}))
@@ -470,6 +478,8 @@ def main():
     p.add_argument("--value-size", type=int, default=0)
     p.add_argument("--timeout", type=float, default=3)
     p.add_argument("--follow", action="store_true")
+    p.add_argument("--nodes", help="the client's endpoints in order, e.g. a,b,c")
+    p.add_argument("--stop-file", help="end early once this file exists")
     p.set_defaults(fn=cmd_load)
     p = sub.add_parser("ping")
     p.add_argument("node")
@@ -479,6 +489,7 @@ def main():
     p.add_argument("node")
     p.add_argument("prefix")
     p.add_argument("ackfile")
+    p.add_argument("--retried", action="store_true", help="the client retried on other members: a key may be newer than its receipt")
     p.set_defaults(fn=cmd_present)
     p = sub.add_parser("lag")
     p.add_argument("lead")
@@ -533,6 +544,7 @@ def main():
     p.add_argument("node")
     p.add_argument("key")
     p.add_argument("--rev", type=int, default=0)
+    p.add_argument("--first", action="store_true")
     p.add_argument("--seconds", type=float, default=3)
     p.set_defaults(fn=cmd_watch)
     a = ap.parse_args()

@@ -17,8 +17,13 @@ steps to reproduce.
   --host B --out FILE` with mode 0600. It holds a private certificate
   authority's certificate, three key pairs signed by it, and a random password
   for etcd's `root` user. The authority's own key is deleted as soon as the
-  three certificates are signed, so nobody can sign a fourth one. `etcdduet up`
-  refuses a secret file that group or others can read.
+  three certificates are signed, so nobody can sign a fourth one with it.
+  `etcdduet up` refuses a secret file that group or others can read.
+  - For a third machine, `secret --extend FILE` makes a second authority,
+    signs one node certificate with it and deletes its key as well. After
+    `expand --secret-file` all nodes trust both authorities. Whoever holds the
+    pair's secret file is `root` already, so this gives nobody a new right.
+    The new file holds root's key and password too. Treat it the same way.
 - **TLS on both ports, with client certificates required on both.**
   - `node.crt`: the certificate both etcd members use, valid for the two
     `--host` names, `localhost`, `127.0.0.1` and `::1`. Peers must present it

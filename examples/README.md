@@ -328,3 +328,10 @@ relying on a learner's copy. Existing destinations require an explicit
 restore with a locally available image. It leaves the pair alone.
 See the [backup drill](../docs/operations.md#drill-a-copied-backup) for
 the scope of the check and full recovery considerations.
+
+## 12. A third machine arrives
+
+Three voting members survive the loss of one without a person. `etcdduet
+expand` on the follow checks the pair and names the first step. The whole way,
+with the point after which there is no way back, is in
+[From the pair to three voting members](../docs/three-members.md).

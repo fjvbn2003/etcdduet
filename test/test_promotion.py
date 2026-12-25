@@ -422,7 +422,8 @@ class EtcdPromotion(unittest.TestCase):
         self.rec.update(lead="first")
         member = dict(name="outsider", learner=True, id=18, peer_urls=["https://outside:2380"])
         with mock.patch.dict(
-            self.command.__globals__, members=lambda *a: [dict(id=17), member], facts=lambda *a: leader
+            self.command.__globals__, members=lambda *a: [dict(id=17), member], facts=lambda *a: leader,
+            get_key=lambda *a: None,        # no `expand` in this cluster
         ):
             with self.assertRaises(SystemExit):
                 tool["join_as_learner"](self.node, 1, "rejoin")

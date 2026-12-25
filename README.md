@@ -47,6 +47,8 @@ It is one Python file (standard library only) that
   cost (`promote`),
 - refuses to start an old lead next to a promoted one (`guard`), turns it
   into the follow again (`rejoin`) and lists what only it had (`salvage`),
+- turns the pair into three voting members when a third machine exists,
+  step by step, on the same data (`expand`),
 - takes a checked snapshot (`backup`), and packs the etcd image and itself
   into one file for a server without a registry (`bundle`, `load`).
 
@@ -79,6 +81,7 @@ It is one Python file (standard library only) that
 >   and independently fence the old host. [See the tests](test/results/startup.md).
 >
 > If any of this is not acceptable, you need a third machine.
+> [`expand`](docs/three-members.md) takes a running pair there.
 
 Status: experimental (0.1.0). Measured with etcd 3.7.4 on one host: Docker
 29.7.2 on macOS (arm64, Docker Desktop), with the two nodes as containers on
@@ -103,6 +106,9 @@ Released under the [MIT No Attribution](LICENSE) license.
   while the mirror process was down stays ([e14](docs/scenarios.md#e14)).
   Locks and leader keys do not survive that.
 - **Three members** is the right answer whenever a third machine exists.
+  Start with three then. A pair that is already running gets there with
+  [`expand`](docs/three-members.md) and keeps its data and revisions. After
+  that etcd elects its leader by itself and this tool only watches.
 
 [Count missing acknowledgements](test/results/quorum.md) for a lost
 voter, a partition and a planned handoff. Check the [startup guard](test/results/startup.md)
@@ -195,7 +201,7 @@ To try a partition on a disposable pair, run
 | Command | What it does | Exit |
 |---|---|---|
 | `secret --host A --host B --out FILE` | A private CA, the certificates and root's password in one file of mode 0600 | 0 |
-| `up` | First time, with `--role lead` or `--role follow`: set the node up and start it. Later: restart it as whatever it was, if `guard` agrees | 0 up, 1 refused or not answering |
+| `up` | First time, with `--role lead` or `--role follow` (`third` for [`expand`](docs/three-members.md)): set the node up and start it. Later: restart it as whatever it was, if `guard` agrees | 0 up, 1 refused or not answering |
 | `down` | Remove the container. Data and config stay | 0 |
 | `guard` | May this node's etcd start? Asks the peer which generation it leads | 0 yes, 1 no |
 | `check [--json] [--max-lag-entries N]` | Read-only replication checks. Also accepts `--prometheus`. | 0 healthy, 1 degraded |
@@ -204,6 +210,9 @@ To try a partition on a disposable pair, run
 | `switch` | Planned exchange of roles. Run on the follow: it becomes the lead; then `rejoin --yes` on the old lead | 0 done, 1 refused or stopped half way |
 | `promote --plan [--from-db]` | Review [the candidate and confirmation procedure](docs/recovery.md) after fencing the voter | 0 plan created, 1 refused |
 | `rejoin [--yes] [--fresh]` | Make this node the follow of the peer on a new directory; the old one is kept | 0 joined, 1 nothing changed |
+| `expand [--other HOST]` | Check whether the pair can become [three voting members](docs/three-members.md) and name the next step. Writes one marker key, as `status` does, and changes nothing else | 0 every check passed, 1 refused |
+| `expand --yes`, `--commit`, `--rollback` | Prepare this node (one restart), let both learners vote (no way back), or return to the pair before that | 0 done, 1 refused or stopped half way |
+| `secret --extend FILE --host C --out NEW` | One more certificate for a third machine, when the pair's file covers two | 0 |
 | `salvage [--dir D] [--since R] [--json]` | List what an old directory of this node holds that was written after the promote that [left it behind](docs/recovery.md#what-only-an-old-directory-holds) | 0 listed, 1 cannot tell |
 | `backup [--to FILE] [--replace]` | A snapshot of this node, checked with `etcdutl` | 0 |
 | `verify-backup FILE [--restore-test]` | Check the SHA-256 trailer offline. Optionally restore and inspect an isolated backend | 0 checked, 1 failed |
@@ -235,6 +244,8 @@ Measured on the test rig; the numbers are from
 | Both servers lose power | The follow starts; the lead starts once the follow's etcd is running ([e09](docs/scenarios.md#e09)) | Start both, or `up --wait-peer SECONDS` on the lead |
 | The lead's data volume is empty after a restart | etcd refuses to start rather than come up as a new, empty cluster ([e09](docs/scenarios.md#e09)) | Fence the voter and review [manual recovery](docs/recovery.md) and `rejoin` |
 | Planned work on the lead's server | `switch` on the follow: 0.4 s (up to 7.4 s when the follow had only just reconnected), no acknowledged write lost, a client saw a pause of about 0.1 s ([e10](docs/scenarios.md#e10)) | `switch` on the follow, `rejoin --yes` on the old lead, point clients at the new lead |
+| Three members after `expand`: one is lost | The other two go on. With the leader killed, a client with a timeout of 1 s could not write for a median of 1.4 s, at most 1.8 s, in 10 runs. With a longer timeout it can take as long as that ([e25](docs/scenarios.md#e25)) | Bring it back with `up` |
+| Three members: two are lost | No writes until a second one is back ([e25](docs/scenarios.md#e25)) | Start one of them |
 
 ## What `promote` costs
 
@@ -350,7 +361,10 @@ The full list, with what would be needed to measure each item, is in
 
 ## Known limitations
 
-- Roles never change by themselves. That is the design.
+- Roles never change by themselves. That is the design. It ends with
+  [`expand`](docs/three-members.md): then three members elect their leader.
+- After `expand` no etcdduet command replaces a lost member or goes back to a
+  pair.
 - Keep the managed learner running for a live snapshot and use
   [`promote --plan --quadlet`](docs/recovery.md#podman-user-services).
   Stop the old lead's unit before `rejoin`. Both recovery commands start
@@ -379,7 +393,7 @@ The full list, with what would be needed to measure each item, is in
 
 ## Related
 
-Two service nodes. No automatic promotion. Check the old writer is isolated before changing who can write. For PostgreSQL, [pgduet](https://github.com/fjvbn2003/pgduet) uses logical replication and per-row conflict resolution. Neither project provides automatic failover.
+Two service nodes, or three voting members after `expand`. No automatic promotion of a learner. Check the old writer is isolated before changing who can write. For PostgreSQL, [pgduet](https://github.com/fjvbn2003/pgduet) uses logical replication and per-row conflict resolution. Neither project provides automatic failover.
 
 [Two-VM trial](test/results/operations.md) · [Two manual recovery drills](test/results/manual-recovery.md) · [Expired approval and rejoin](test/results/approval-expiry.md)
 

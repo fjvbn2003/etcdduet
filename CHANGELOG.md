@@ -7,6 +7,27 @@ While the version is 0.x, any release may change commands, options or output.
 
 ## [Unreleased]
 
+- Add `expand`: a running pair becomes three voting members when a third
+  machine exists, without a new cluster. It checks before every step, adds
+  the third machine as a learner (`up --role third`), lets both learners vote
+  only when they are in sync (`--commit`, no way back) and can be taken back
+  before that (`--rollback`). A copy counts as in sync when it shows a write
+  made during the check. Each step can be repeated after an
+  interruption. The lead's etcd restarts once. See
+  [From the pair to three voting members](docs/three-members.md).
+- Add `secret --extend FILE --host C --out NEW`: a certificate for a third
+  machine, for a pair whose secret file covers two.
+- On a node of three voting members `promote`, `switch` and `rejoin` refuse,
+  `guard` lets it start without asking the others, and `status` and `check`
+  look at three members and ask the peer ports of the other two. There
+  `check --json` has a third entry, `other`, in `nodes`, and two more reasons,
+  `peer_port_unreachable` and `other_port_unreachable`. The schema stays 1.
+  Nothing changes in the output for a pair.
+- The certificate end that `check` reports is the earliest one when `ca.crt`
+  holds several CAs. With one CA nothing changes.
+- New scenarios e24 and e25: the expansion under load, stopped at every
+  point, and what three members do when one, two or all are lost.
+
 - `salvage` could report "0 keys" for a directory that still held the only
   copy of acknowledged writes. It compared every old directory with the
   latest promotion. Now each promotion is kept in the generation record and

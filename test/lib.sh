@@ -13,9 +13,11 @@ CT=$ETCDDUET_RUNTIME
 IMG=${ETCDDUET_IMAGE:-gcr.io/etcd-development/etcd:v3.7.4}
 PA=${ETCDDUET_TEST_PORT_A:-12379}
 PB=${ETCDDUET_TEST_PORT_B:-22379}
+PC=${ETCDDUET_TEST_PORT_C:-42379}      # the third machine, in e24 and e25 only
 LINK_SUBNET=${ETCDDUET_TEST_SUBNET:-10.112.7.0/24}
 IP_A=${ETCDDUET_TEST_IP_A:-10.112.7.11}
 IP_B=${ETCDDUET_TEST_IP_B:-10.112.7.12}
+IP_C=${ETCDDUET_TEST_IP_C:-10.112.7.13}
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 # A fresh name and a private child directory are allocated even if KEEP=1.
 WORK=$(python3 "$ROOT/test/sandbox.py" new "$CT" "$$") || exit 2
@@ -48,18 +50,18 @@ sandbox_image() {
 E="python3 $ROOT/bin/etcdduet"
 P="env ETCDDUET_TEST_DIR=$WORK python3 $ROOT/test/probe.py"
 UP_EXTRA=${ETCDDUET_UP_EXTRA:-}
-export ETCDDUET_RUNTIME ETCDDUET_IMAGE=$IMG ETCDDUET_TEST_PORT_A=$PA ETCDDUET_TEST_PORT_B=$PB
+export ETCDDUET_RUNTIME ETCDDUET_IMAGE=$IMG ETCDDUET_TEST_PORT_A=$PA ETCDDUET_TEST_PORT_B=$PB ETCDDUET_TEST_PORT_C=$PC
 
-# Scope scenario resets to this run's containers, volumes and three networks.
+# Scope scenario resets to this run's containers, volumes and networks.
 rig_down() {
   local c
-  for c in ${RIG}-a ${RIG}-b ${RIG}-a-init ${RIG}-b-init ${RIG}-a-salvage ${RIG}-b-salvage ${RIG}-m ${RIG}-m-init; do $CT rm -f $c >/dev/null 2>&1; done
-  $CT volume rm ${RIG}-a-data ${RIG}-b-data ${RIG}-m-data >/dev/null 2>&1
-  for c in ${RIG}-link ${RIG}-lan-a ${RIG}-lan-b; do $CT network rm $c >/dev/null 2>&1; done
-  rm -rf "$WORK/conf-a" "$WORK/conf-b" "$WORK/conf-m" "$WORK/data-a" "$WORK/data-b" 2>/dev/null
+  for c in ${RIG}-a ${RIG}-b ${RIG}-c ${RIG}-a-init ${RIG}-b-init ${RIG}-a-salvage ${RIG}-b-salvage ${RIG}-m ${RIG}-m-init; do $CT rm -f $c >/dev/null 2>&1; done
+  $CT volume rm ${RIG}-a-data ${RIG}-b-data ${RIG}-c-data ${RIG}-m-data >/dev/null 2>&1
+  for c in ${RIG}-link ${RIG}-lan-a ${RIG}-lan-b ${RIG}-lan-c; do $CT network rm $c >/dev/null 2>&1; done
+  rm -rf "$WORK/conf-a" "$WORK/conf-b" "$WORK/conf-c" "$WORK/conf-m" "$WORK/data-a" "$WORK/data-b" "$WORK/data-c" 2>/dev/null
   return 0
 }
-rig_clean() { rig_down; rm -f "$WORK/secret"; }
+rig_clean() { rig_down; rm -f "$WORK/secret" "$WORK/secret-c"; }
 
 # A test that needs an empty data store must reset the active backend.
 # Only use after stopping and removing the fixture container.
@@ -76,9 +78,13 @@ reset_test_data() {
 # The peer port is published on 127.0.0.1 too (client port + 1) and given to the node as --peer-probe:
 # `guard` asks the peer's peer port from the host, and the host cannot reach the link network's addresses
 # where the runtime keeps its networks inside a virtual machine (Docker Desktop).
-node_opts() { # the options that describe node a|b on the rig
-  local n=$1 port ip pip link lan pport data
-  if [ "$n" = a ]; then port=$PA ip=$IP_A pip=$IP_B pport=$PB; else port=$PB ip=$IP_B pip=$IP_A pport=$PA; fi
+node_opts() { # the options that describe node a|b on the rig, or c, the third machine of e24 and e25
+  local n=$1 port ip pip link lan pport data secret=$WORK/secret other=
+  case "$n" in
+    a) port=$PA ip=$IP_A pip=$IP_B pport=$PB;;
+    b) port=$PB ip=$IP_B pip=$IP_A pport=$PA;;
+    c) port=$PC ip=$IP_C pip=$IP_A pport=$PA secret=$WORK/secret-c other="--other-probe 127.0.0.1:$((PB + 1))";;
+  esac
   # RIG_DATA=host: a directory of the host instead of a named volume
   local ownership=
   if [ "${RIG_DATA:-}" = host ]; then
@@ -100,12 +106,13 @@ node_opts() { # the options that describe node a|b on the rig
   # hang on the link network. That alone was not enough (docs/scenarios.md, "A note on the rig"): the link
   # network is also created --internal in rig_nets.
   if [ "$CT" = docker ]; then lan="name=${RIG}-lan-$n,gw-priority=1"; else lan="${RIG}-lan-$n"; fi
-  echo "--advertise $ip --peer $pip --secret-file $WORK/secret --data $data $ownership --network $lan --network $link --publish 127.0.0.1:$port:2379 --publish 127.0.0.1:$((port + 1)):2380 --peer-probe 127.0.0.1:$((pport + 1)) $UP_EXTRA"
+  echo "--advertise $ip --peer $pip --secret-file $secret $other --data $data $ownership --network $lan --network $link --publish 127.0.0.1:$port:2379 --publish 127.0.0.1:$((port + 1)):2380 --peer-probe 127.0.0.1:$((pport + 1)) $UP_EXTRA"
 }
 # node_up a|b lead|follow [more options]: the real `etcdduet up`
 node_up() { local n=$1 r=$2 o; shift 2; read -ra o <<< "$(node_opts "$n")"; $E up --name "${RIG}-$n" --conf "$WORK/conf-$n" --role "$r" "${o[@]}" "$@"; }
 Ea() { local c=$1; shift; $E "$c" --name ${RIG}-a --conf "$WORK/conf-a" "$@"; }
 Eb() { local c=$1; shift; $E "$c" --name ${RIG}-b --conf "$WORK/conf-b" "$@"; }
+Ec() { local c=$1; shift; $E "$c" --name ${RIG}-c --conf "$WORK/conf-c" "$@"; }
 
 # q NODE ARGS...: etcdctl inside the node's container, as root (the container carries the certificate settings)
 q() { local n=$1; shift; $CT exec -i "${RIG}-$n" etcdctl "$@" 2>&1; }

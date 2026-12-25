@@ -47,6 +47,8 @@ etcdduet 은 파이썬 파일 하나(표준 라이브러리만 사용)이고, �
   올립니다(`promote`).
 - 승격된 노드 옆에서 옛 lead 가 뜨는 것을 막고(`guard`), 옛 lead 를 다시 follow 로
   되돌리며(`rejoin`), 옛 lead 에만 있던 것을 보여 줍니다(`salvage`).
+- 세 번째 장비가 생기면 자료를 그대로 둔 채 쌍을 한 단계씩 투표 멤버 셋으로
+  바꿉니다(`expand`).
 - 검사까지 마친 스냅샷을 뜨고(`backup`), 레지스트리에 닿지 못하는 서버를 위해 etcd
   이미지와 도구 자신을 파일 하나로 묶습니다(`bundle`, `load`).
 
@@ -77,6 +79,7 @@ etcdduet 은 파이썬 파일 하나(표준 라이브러리만 사용)이고, �
 >   반드시 별도로 이전 서버를 격리하세요. [시험 결과](test/results/startup.md#한국어)
 >
 > 이 가운데 받아들일 수 없는 것이 있다면 세 번째 장비가 필요합니다.
+> 돌고 있는 쌍은 [`expand`](docs/three-members.ko.md) 로 세 대 구성까지 갈 수 있습니다.
 
 상태: 실험 단계(0.1.0)입니다. etcd 3.7.4 로, 장비 한 대에서 실측했습니다. macOS
 (arm64, Docker Desktop)의 Docker 29.7.2 이고, 두 노드는 그 한 대 위의 컨테이너
@@ -100,7 +103,10 @@ Docker 28.0.4 와, 러너의 일반 사용자로 돌린 Podman 4.9.3 으로 돌�
   없어 영영 만료되지 않으며, 미러 프로세스가 내려가 있는 동안 원본에서 지운 키는
   그대로 남습니다([e14](docs/scenarios.md#e14)). 잠금과 리더 키는 이것을 견디지
   못합니다.
-- **멤버 셋**은 세 번째 장비가 있다면 언제나 옳은 답입니다.
+- **멤버 셋**은 세 번째 장비가 있다면 언제나 옳은 답입니다. 처음부터 세 대라면 세 대로
+  시작하십시오. 이미 돌고 있는 쌍은 [`expand`](docs/three-members.ko.md) 로 자료와
+  리비전을 그대로 둔 채 옮겨 갑니다. 그 뒤에는 etcd 가 스스로 리더를 뽑고, 이 도구는
+  지켜보기만 합니다.
 
 [두 투표자와 비투표 복제본의 차이](test/results/quorum.md#한국어)를 단절과 계획 전환
 실험으로 확인하세요. 기존 설치를 바꾸기 전에는 [재시작 차단 시험](test/results/startup.md#한국어)도
@@ -189,7 +195,7 @@ bin/etcdduet check --prometheus --max-lag-entries 100
 | 명령 | 하는 일 | 종료 코드 |
 |---|---|---|
 | `secret --host A --host B --out FILE` | 사설 CA, 인증서, root 비밀번호를 권한 0600 인 파일 하나로 | 0 |
-| `up` | 처음에는 `--role lead` 또는 `--role follow` 로 노드를 구성하고 띄웁니다. 그 뒤에는 `guard` 가 허락하면 원래 역할로 다시 띄웁니다 | 0 올라옴, 1 거절 또는 응답 없음 |
+| `up` | 처음에는 `--role lead` 또는 `--role follow`([`expand`](docs/three-members.ko.md) 에서는 `third`) 로 노드를 구성하고 띄웁니다. 그 뒤에는 `guard` 가 허락하면 원래 역할로 다시 띄웁니다 | 0 올라옴, 1 거절 또는 응답 없음 |
 | `down` | 컨테이너를 지웁니다. 자료와 설정은 남습니다 | 0 |
 | `guard` | 이 노드의 etcd 를 띄워도 되는가. 상대가 어느 세대의 lead 인지 묻습니다 | 0 된다, 1 안 된다 |
 | `check [--json] [--max-lag-entries N]` | 읽기 전용 복제 상태 점검. `--prometheus` 출력도 지원합니다. | 0 정상, 1 이상 |
@@ -198,6 +204,9 @@ bin/etcdduet check --prometheus --max-lag-entries 100
 | `switch` | 계획된 역할 교대. follow 에서 실행하면 그 노드가 lead 가 됩니다. 그다음 옛 lead 에서 `rejoin --yes` | 0 끝남, 1 거절 또는 중간에 멈춤 |
 | `promote --plan [--from-db]` | 이전 주 노드를 격리한 후 [승격 계획과 승인 절차](docs/recovery.ko.md)를 검토합니다 | 0 계획 생성, 1 거부 |
 | `rejoin [--yes] [--fresh]` | 이 노드를 새 디렉터리에서 상대의 follow 로 만듭니다. 옛 디렉터리는 남깁니다 | 0 합류, 1 바뀐 것 없음 |
+| `expand [--other HOST]` | 이 쌍이 [투표 멤버 셋](docs/three-members.ko.md)이 될 수 있는지 검사하고 다음 단계를 알려 줍니다. `status`처럼 표시용 키 하나를 쓰는 것 말고는 바꾸지 않습니다 | 0 검사 모두 통과, 1 거절 |
+| `expand --yes`, `--commit`, `--rollback` | 이 노드 준비(재시작 한 번), 학습자 둘에게 투표권 주기(되돌릴 수 없음), 그 전에 쌍으로 되돌리기 | 0 끝남, 1 거절 또는 중간에 멈춤 |
+| `secret --extend FILE --host C --out NEW` | 쌍의 인증서가 두 대에만 유효할 때, 세 번째 장비의 인증서를 하나 더 만듭니다 | 0 |
 | `salvage [--dir D] [--since R] [--json]` | 이 노드의 옛 디렉터리에서, [그 디렉터리를 떠난 승격](docs/recovery.ko.md#이전-디렉터리에만-있는-쓰기) 뒤에 쓰인 것을 나열합니다 | 0 나열함, 1 판단할 수 없음 |
 | `backup [--to FILE] [--replace]` | 이 노드의 스냅샷을 뜨고 `etcdutl` 로 검사합니다 | 0 |
 | `verify-backup FILE [--restore-test]` | SHA-256을 오프라인으로 확인합니다. 선택 시 격리된 환경에서 복원 후 DB를 읽습니다. | 0 성공, 1 실패 |
@@ -228,6 +237,8 @@ bin/etcdduet check --prometheus --max-lag-entries 100
 | 두 서버 모두 전원이 나감 | follow 가 뜨고, follow 의 etcd 가 돌기 시작하면 lead 가 뜹니다([e09](docs/scenarios.md#e09)) | 둘 다 띄우거나, lead 에서 `up --wait-peer 초` |
 | 재시작해 보니 lead 의 자료 볼륨이 비어 있음 | etcd 는 새 빈 클러스터로 뜨지 않고 시작을 거절합니다([e09](docs/scenarios.md#e09)) | 상대 격리 후 [수동 복구](docs/recovery.ko.md)와 `rejoin` 검토 |
 | lead 서버의 계획된 작업 | follow 에서 `switch`: 0.4초(follow 가 막 다시 붙은 직후에는 최대 7.4초), 응답받은 쓰기는 하나도 잃지 않았고, 클라이언트가 본 멈춤은 약 0.1초([e10](docs/scenarios.md#e10)) | follow 에서 `switch`, 옛 lead 에서 `rejoin --yes`, 클라이언트를 새 lead 로 돌립니다 |
+| `expand` 뒤 멤버 셋 가운데 하나를 잃음 | 나머지 둘이 이어 갑니다. 리더를 강제 종료했을 때 타임아웃을 1초로 둔 클라이언트가 쓰지 못한 시간은 10회에서 중앙값 1.4초, 최대 1.8초였습니다. 타임아웃이 더 길면 그만큼 길어질 수 있습니다([e25](docs/scenarios.md#e25)) | `up` 으로 다시 띄웁니다 |
+| 멤버 셋 가운데 둘을 잃음 | 두 번째 멤버가 돌아올 때까지 쓰기가 멈춥니다([e25](docs/scenarios.md#e25)) | 둘 중 하나를 띄웁니다 |
 
 ## `promote` 의 대가
 
@@ -336,7 +347,9 @@ Rocky Linux 9.8 x86_64 KubeVirt VM 두 대에서 투표 멤버와 학습자를 �
 
 ## 알려진 한계
 
-- 역할은 저절로 바뀌지 않습니다. 설계가 그렇습니다.
+- 역할은 저절로 바뀌지 않습니다. 설계가 그렇습니다. 다만 [`expand`](docs/three-members.ko.md)
+  를 마치면 멤버 셋이 스스로 리더를 뽑습니다.
+- `expand` 뒤에 잃은 멤버를 교체하거나 다시 쌍으로 돌아가는 명령은 없습니다.
 - Quadlet 학습 노드는 실행한 상태로 [`promote --plan --quadlet`](docs/recovery.ko.md#podman-사용자-서비스)을
   사용해 온라인 스냅샷을 받으세요. 기존 주 노드의 유닛은 `rejoin` 전에
   중지하세요. 두 복구 명령은 독립 컨테이너를 시작합니다.
@@ -360,7 +373,7 @@ Rocky Linux 9.8 x86_64 KubeVirt VM 두 대에서 투표 멤버와 학습자를 �
 
 ## 관련 프로젝트
 
-서비스 노드는 두 대입니다. 자동 승격은 없습니다. 쓰기 역할을 바꿀 때는 기존 쓰기 경로가 차단됐는지 먼저 확인하세요. PostgreSQL용 [pgduet](https://github.com/fjvbn2003/pgduet)은 논리 복제와 행 단위 충돌 처리를 사용합니다. 두 프로젝트 모두 운영자가 직접 복구합니다.
+서비스 노드는 두 대이고, `expand` 뒤에는 투표 멤버 세 대입니다. 학습자를 자동으로 승격하지 않습니다. 쓰기 역할을 바꿀 때는 기존 쓰기 경로가 차단됐는지 먼저 확인하세요. PostgreSQL용 [pgduet](https://github.com/fjvbn2003/pgduet)은 논리 복제와 행 단위 충돌 처리를 사용합니다. 두 프로젝트 모두 운영자가 직접 복구합니다.
 
 [두 VM 시험 결과](test/results/operations.md) · [주 VM 정지와 수동 복구 시험](test/results/manual-recovery.md#한국어) · [만료된 승인 거부와 재합류 시험](test/results/approval-expiry.md#한국어)
 

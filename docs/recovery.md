@@ -40,6 +40,11 @@ cancel input with Ctrl+C and keep writes paused.
 )
 ```
 
+A node of a cluster that [`expand`](three-members.md) turned into three
+voting members refuses `promote`, also with `--from-db`. Start a second member
+instead. During an expansion that is not finished, stop the third machine
+before you promote the follow. It cannot follow the new cluster.
+
 ## When to stop
 
 - Confirmation needs both wall time and the system monotonic clock.

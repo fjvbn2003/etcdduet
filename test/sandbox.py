@@ -12,9 +12,9 @@ from pathlib import Path
 
 TOOL = "etcdduet"
 PREFIX = "ed"
-CONTAINERS = "a b a-init b-init a-salvage b-salvage m m-init x-a x-b x-p1 x-p2a x-p2b x-tool".split()
-VOLUMES = "a-data b-data m-data x-a-data x-b-data x-bak".split()
-NETWORKS = "link lan-a lan-b x-link".split()
+CONTAINERS = "a b c a-init b-init a-salvage b-salvage m m-init x-a x-b x-p1 x-p2a x-p2b x-tool".split()
+VOLUMES = "a-data b-data c-data m-data x-a-data x-b-data x-bak".split()
+NETWORKS = "link lan-a lan-b lan-c x-link".split()
 UNITS = "a b".split()
 BASE = Path(os.environ.get(TOOL.upper() + "_TEST_DIR") or Path(__file__).resolve().parents[1] / ".work")
 PATTERN = re.compile(PREFIX + "-[a-f0-9]{24}")
