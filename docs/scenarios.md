@@ -55,11 +55,15 @@ timings are pessimistic by an unknown amount and vary between runs.
 | [e15 with 1,000,000 keys](../test/results/0.1.0-arm64-docker-e15-1m.log) | 2026-12-10 21:42 | 8 passed, 0 failed | 334 s | 6 / 6 | none |
 | [e00](../test/results/0.1.0-arm64-docker-e00.log) | 2026-12-10 21:48 | exploration, no checks | not timed | 6 | |
 | [run 3](../test/results/0.1.0-arm64-docker-run3-expand.log), with e22 to e25 | 2026-12-25 11:33 | 279 passed, 0 failed | 2123 s | 12 / 51 | none |
+| [run 4](../test/results/0.1.0-arm64-docker-run4-switch.log), only e02, e11, e20 and e22 to e24 | 2026-12-25 14:03 | 107 passed, 0 failed | 934 s | 56 / 54 | none |
+| [before and after](../test/results/0.1.0-arm64-docker-switch-before-after.log): e10, e11 and e22 without and with the write that `switch` waits for | 2026-12-25, from 13:44 | [see e10](#e10-write) | | 6 to 68 | none |
 
 Run 3 was made after 0.1.0 with the changes listed as unreleased in the
 changelog, and with ten kills per round in e25. Each container had a memory
 limit of 512 MB. The numbers in the table below are from runs 1 and 2, those
-of e24 and e25 from run 3.
+of e24 and e25 from run 3. Run 4 and the comparison were made after `switch`
+learned to wait for a write ([e10](#e10-write)). The rows of e10 and e11 in the
+table are from before that.
 
 Runs 1 and 2 are the same code, one right after the other. Run 0 is the same
 tool and the same scenarios on the rig as it was before
@@ -680,6 +684,28 @@ ok    both containers restarted by the runtime: the roles are as they were (A=le
 ok    switch on the follow refuses and changes nothing
 ```
 
+<a id="e10-write"></a>
+
+### The time with the wait for a write
+
+The times above are from before `switch` waited until a write on the lead has
+arrived ([why](design.md#a-write-has-to-arrive-before-the-vote)). On
+2026-12-25 the old and the new code took turns, two runs of e10 each. Between
+6 and 55 containers of other projects ran on the host. Four switches per run
+had no client, two had one that writes. All numbers in ms:
+
+| | old code | new code |
+|---|---|---|
+| With a client: whole | 534 541 728 917 | 661 695 728 729 |
+| With a client: until promoted | 114 117 167 239 | 276 282 313 335 |
+| With a client: longest gap the client saw | 107.8 125.2 135.4 137.3 | 103.4 112.0 114.1 118.1 |
+| Idle: whole | 494 504 527 528 563 577 582 647 | 665 674 680 744 917 957 961 1096 |
+| Two voting members, all twelve | 386 to 678 | 373 to 647 |
+
+The check costs one write and at least two questions, each a `docker exec`,
+before anything is changed. The time with two voting members and the client's
+pause did not grow. The host was busier in the second run of each.
+
 <a id="e11"></a>
 
 ## e11: a learner that is behind is not promoted
@@ -699,6 +725,32 @@ message its documentation gives, and still does 0.3 seconds after the link
 came back. `switch` waits for the follow to catch up, up to `--timeout`, and
 then goes through. Where exactly etcd draws the line (its documentation says
 the learner's log must be within 90% of the leader's) was not measured.
+
+`switch` now waits until the follow has everything, not only until etcd
+accepts it. That was measured right after a reconnect in two series on
+2026-12-25, with a new pair for each try
+([log](../test/results/0.1.0-arm64-docker-switch-before-after.log), and the
+e11 of run 4):
+
+| | old code | new code |
+|---|---|---|
+| First series, 41 to 68 other containers where that was counted: tries, finished | 31, 31 | 32, 31 |
+| whole (s), median in brackets | 0.7 to 10.7 (6.6) | 4.2 to 16.1 (7.3) |
+| two voting members (s) | 0.5 to 5.5 (4.9) | 3.9 to 9.8 (4.8) |
+| Second series, old and new at the same time, 20 to 40 other containers: tries, finished | 40, 40 | 40, 40 |
+| whole (s) | 4.3 to 8.7 (5.3) | 4.4 to 8.7 (6.0) |
+| two voting members (s) | 4.1 to 5.2 (4.9) | 4.1 to 5.0 (4.9) |
+
+In three tries of the first series the new code left two voting members for 9.0
+to 9.8 s. The old code never needed more than 5.5 s for that part, and neither
+did the new one in the second series. Why was not found.
+
+One try of the first series stopped half way with the new code: the follow had
+been promoted, and etcd gave up the leadership transfer ("leader transfer took
+too long"). `switch` waited 30 s, exited 1 and left two voting members. That
+step is the same in the old code. The second series was made to see it again
+with etcd's own logs kept, but it did not happen in 40 tries, so the cause is
+still unknown.
 
 <a id="e12"></a>
 
@@ -965,33 +1017,44 @@ was not read to confirm this.
 ## e22: only the peer port is cut
 
 Added after 0.1.0, so it is not in runs 1 and 2. The output below is from
-2026-12-25, on the same laptop, with 16 containers of other projects
-running at the start. The follow shows a certificate on its peer port that
-the lead does not accept. Its client port keeps the right one.
+[run 4](../test/results/0.1.0-arm64-docker-run4-switch.log), 2026-12-25, on
+the same laptop, with 56 containers of other projects running at the start.
+The follow shows a certificate on its peer port that the lead does not accept.
+Its client port keeps the right one.
 
 ```text
 == e22 only the peer port is cut: both nodes still answer their clients
 ok    check on a: exit 0, reasons: -, lag_entries 0
-ok    12 checks while a client wrote 1552 keys: no false alarm
+ok    12 checks while a client wrote 1377 keys: no false alarm
 ok    both client ports answer, and the learner still names its leader (term 3, the lead's 3)
 ok    check on a: exit 0, reasons: -, lag_entries 0
-(nothing was written since the cut: the follow lacks nothing, and check cannot see the cut)
+(nothing was written since the cut: the follow lacks nothing, and check cannot see the cut. `switch` writes its marker and waits for it)
+ok    switch on b: exit 1, etcdduet: nothing changed: a write on the lead did not arrive here within 3 s. This node is still catching up, or the peer port
+ok    and nothing was changed: A leads and takes writes, B follows, no trace of a switch
 ok    none of ten acknowledged writes is on the follow
-ok    check on a: exit 1, reasons: replication_stalled, lag_entries 10
-ok    check --max-lag-entries 100 on b: exit 1, reasons: replication_stalled, lag_entries 10
+ok    check on a: exit 1, reasons: replication_stalled, lag_entries 12
+ok    check --max-lag-entries 100 on b: exit 1, reasons: replication_stalled, lag_entries 12
 ok    status says DEGRADED too
 ok    check on a: exit 0, reasons: -, lag_entries 0
 ok    check on b: exit 0, reasons: -, lag_entries 0
 ok    verify says IDENTICAL
-(e22 took 64 s)
+ok    switch on b: exit 0, switched in 2136 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 985 ms, leadership moved after 1817 ms; two voting members for 1151 ms)
+(e22 took 84 s)
 ```
 
 - A learner that has lost its lead keeps its last leader and term, so these
   two values say nothing about the link.
 - Before `check` watched for progress, the two lines with
-  `replication_stalled` were HEALTHY with the same gap of ten entries.
+  `replication_stalled` were HEALTHY with a gap of ten entries.
 - Until something is written after the cut, `check` stays healthy. `status`
   writes a marker and does not depend on that.
+- `switch` did not write first until this step was added. The old code in the
+  same scenario promoted B although nothing reached it, and stopped with
+  "member identity changed or an endpoint reports an alarm". After that a
+  write on A ended with "context deadline exceeded", and B refuses writes as
+  a learner does: it never heard that it votes
+  ([log](../test/results/0.1.0-arm64-docker-switch-before-after.log)).
+  Once the connection was back, `switch` finished the job.
 
 <a id="e23"></a>
 
@@ -1271,5 +1334,5 @@ The timings in the original reports above remain the original measurements.
 | An etcd upgrade of a pair | One image | Two image tags |
 | A pair left with two voters after one of them is lost for good | The repair (`--force-new-cluster` on a voter) is etcd's own and was not run | |
 | A database larger than about 180 MB, long compaction histories, quota alarms | The largest run is 1,000,000 small keys | |
-| A run on a host with nothing else running | Between 3 and 51 containers of other projects ran on the host at the start or end of a run | The same commands on an idle machine |
+| A run on a host with nothing else running | Between 3 and 68 containers of other projects ran on the host at the start or end of a run | The same commands on an idle machine |
 | Why Docker Desktop cut a published port when another network was taken off the container | Worked around in the rig, not understood | |

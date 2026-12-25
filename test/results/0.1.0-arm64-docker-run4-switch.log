@@ -1,0 +1,184 @@
+etcdduet scenarios, 2026-12-25T14:03:26Z
+  | etcdduet 0.1.0
+  | python 3.9.6, Darwin 25.5.0 arm64
+  | runtime docker: client 29.7.2, server 29.7.2 linux/arm64
+  | image gcr.io/etcd-development/etcd:v3.7.4: id sha256:47d217be8ec4ca943954b5f4bf8029ee9bc0ffb05fbe2a44d579a1f640e03ed4, linux/arm64, 21.0 MB
+  | image digest gcr.io/etcd-development/etcd@sha256:47d217be8ec4ca943954b5f4bf8029ee9bc0ffb05fbe2a44d579a1f640e03ed4
+  | etcd in the image: etcd Version: 3.7.4; Git SHA: 2e8a5c9; Go Version: go1.26.11; Go OS/Arch: linux/arm64
+  | GNU bash, version 3.2.57(1)-release (arm64-apple-darwin25)
+  | openssl on the host (used by `etcdduet secret`): LibreSSL 3.3.6
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 56
+== e02 (control) two voting members instead of a voter and a learner: one of them stops
+  etcdctl member promote on the lead: Member 1bd727cb43bcebf2 promoted in cluster  efae8ef9429e11c
+  ok    status calls it what it is and says DEGRADED
+  a write on the surviving voter: Error: context deadline exceeded
+  ok    serializable reads still work on the surviving voter
+  a linearizable read: Error: context deadline exceeded
+  keeping the lease alive: Error: etcdserver: no leader
+  member list: Error: context deadline exceeded
+  client: 611 writes acknowledged before the other voter stopped, then every write failed: "0 timeout: The read operation timed out" (first failure 5.86 s into the load; 3 failures until the load ended)
+  ok    with two voters, losing either one stops every write: the pair is less available than one node alone
+  a watch that was open on the surviving voter the whole time: open until the time was up, 611 events delivered
+  ok    a direct docker start left the same member b stopped
+  writes came back 139 ms after the stopped voter's container was started again
+  | switched in 3632 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 87 ms, leadership moved after 460 ms; two voting members for 3544 ms)
+  | The old lead was removed from the cluster and its etcd stops by itself. Run `etcdduet rejoin --yes` on 10.112.27.11
+  | to bring it back as the follow. Until then this node has no copy elsewhere.
+  ok    `switch` on the voter that is to lead ends it: B is the only voting member
+  ok    and `rejoin --yes` on the other makes it the follow
+  (e02 took 68 s)
+== e11 the learner is behind: etcd refuses to make it a voter
+  member promote, the learner cut off and 3000 entries behind: Error: etcdserver: can only promote a learner member which is in sync with leader
+  ok    the refusal is the one the documentation gives
+  the same 0.3 s after the link came back: Error: etcdserver: can only promote a learner member which is in sync with leader
+  | switched in 16138 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 7131 ms, leadership moved after 7824 ms; two voting members for 9007 ms)
+  ok    switch on the follow, started while it was still catching up and the lead was taking writes: it waited and went through
+  (e11 took 58 s)
+== e20 the data in a directory of the host instead of a named volume
+  ok    a pair on two host directories starts, and verify says IDENTICAL
+  what etcd made of the directory: gen-1 ; mode of gen-1 as the host sees it: 0o700
+  ok    switch: switched in 2129 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 672 ms, leadership move
+  ok    rejoin: REJOINED in 13901 ms: this node follows 10.112.27.12 (generation 2); caught up to revision 27 2992 ms after its containe
+  ok    promote: PROMOTED in 12753 ms: this node leads generation 3, a new cluster 2f3360fcf21bde08, built from its snapshot
+  ok    rejoin: REJOINED in 20546 ms: this node follows 10.112.27.11 (generation 3); caught up to revision 1000030 9070 ms after its con
+  directories on the host afterwards: A: gen-1 gen-2 gen-3 promote-g3-0d01407c2c7fcd8a.db  B: gen-1 gen-3 
+  ok    backup: revision 1000030, 2004 keys, hash 702808861, 155.6 kB, in 254 ms: /etcd-data/etcdduet-backup-20261225T140716Z.db in the data volume .work/data-b
+  ok    the caller removed both host trees
+  (e20 took 103 s)
+== e22 only the peer port is cut: both nodes still answer their clients
+  ok    check on a: exit 0, reasons: -, lag_entries 0
+  ok    12 checks while a client wrote 1377 keys: no false alarm
+  ok    both client ports answer, and the learner still names its leader (term 3, the lead's 3)
+  ok    check on a: exit 0, reasons: -, lag_entries 0
+  (nothing was written since the cut: the follow lacks nothing, and check cannot see the cut. `switch` writes its marker and waits for it)
+  ok    switch on b: exit 1, etcdduet: nothing changed: a write on the lead did not arrive here within 3 s. This node is still catching up, or the peer port
+  ok    and nothing was changed: A leads and takes writes, B follows, no trace of a switch
+  ok    none of ten acknowledged writes is on the follow
+  ok    check on a: exit 1, reasons: replication_stalled, lag_entries 12
+  ok    check --max-lag-entries 100 on b: exit 1, reasons: replication_stalled, lag_entries 12
+  ok    status says DEGRADED too
+  ok    check on a: exit 0, reasons: -, lag_entries 0
+  ok    check on b: exit 0, reasons: -, lag_entries 0
+  ok    verify says IDENTICAL
+  ok    switch on b: exit 0, switched in 2136 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 985 ms, leadership moved after 1817 ms; two voting members for 1151 ms)
+  (e22 took 84 s)
+== e23 salvage a directory that two promotes left behind
+  | gen-1: 2 keys were written after revision 4 (the directory is at revision 6)
+  |   order/2 = only-on-a  (revision 5)
+  |   order/3 = only-on-a  (revision 6)
+  | Deletions made there after that revision are not listed. Nothing was copied anywhere.
+  ok    after one promote, salvage lists the two writes only gen-1 has
+  the generation record now: {"bumped": 1000000, "forks": [{"cluster": "618c2d661fff400", "gen": 2, "revision": 4}, {"cluster": "f0f66e5835f1c9e6", "gen": 3, "revision": 1000008}], "from_revision": 1000008, "gen": 3, "how": "promote", "lead": "10.112.27.11", "since": "2026-12-25T14:10:29Z"}
+  | gen-1: 2 keys were written after revision 4 (the directory is at revision 6)
+  |   order/2 = only-on-a  (revision 5)
+  |   order/3 = only-on-a  (revision 6)
+  | Deletions made there after that revision are not listed. Nothing was copied anywhere.
+  ok    after a second promote it still lists them
+  | etcdduet: revision 1000008 is beyond the last one in gen-1 (revision 6), so nothing can be said about writes after it. It belongs to a later generation; give --since REVISION from the time gen-1 was in use
+  ok    a revision beyond the directory is refused, not answered with 0 keys
+  ok    every line of salvage --json is a JSON object
+  -- a planned switch afterwards keeps the history
+  ok    after a switch it still lists them
+  ok    the directory that the switch left cannot be started alone, and salvage says so
+  ok    status says HEALTHY
+  (e23 took 179 s)
+== e24 from the pair to three voting members under load, interrupted at every step
+  -- why both nodes are prepared before the third machine is added
+  ok    etcd as it is refuses a second learner: Error: etcdserver: too many learner members in cluster
+  ok    with only the lead set to two, the lead lists the third member and the follow does not. The follow logged "error":"membership: too many learner members in cluster" and nothing else happened
+  -- refusals
+  | wrote REPO/.work/ed-94eabcea238f0370f990071a/secret-c (mode 0600): a certificate for 10.112.27.13, valid 3650 days, and a ca.crt that trusts it and the pair
+  | copy the file to all three servers: `expand --secret-file` reads its ca.crt on the two that exist, `up --role third` all of it
+  ok    expand on b: exit 1, REFUSED the pair's certificates are not valid for 10.112.27.13. Make a file with `etcdduet secret --extend FILE --host 10.112.27.13 --out NEW` and give it here with --secret-file NEW
+  ok    expand on a: exit 1, Nothing changed: the next step runs on 10.112.27.12.
+  ok    the third machine cannot join an unprepared pair: etcdduet: the pair does not expect 10.112.27.13 as its third member. Run `etcdduet expand --other 10.112.27.13` on the follow first.
+  ok    expand on b: exit 1, REFUSED REPO/.work/ed-94eabcea238f0370f990071a/secret-x was not made from this pair's secret file for 10.112.27.13
+  ok    expand on b: exit 0, Nothing to take back: no expansion is under way.
+  ok    check on b: exit 0, reasons: -, lag_entries 0
+  ok    expand on b: exit 1, REFUSED a copy is still behind the leader after 3 s: it does not get what is written now
+  (nothing had been written since the cut. `check` cannot see it then; `expand` writes its marker and waits for it)
+  ok    expand on b: exit 1, REFUSED a copy is still behind the leader after 3 s: it does not get what is written now
+  ok    and nothing was changed
+  -- a learner on C, nobody writes, and the link of the follow is cut before the last step
+  ok    expand on b: exit 0, PREPARED: 10.112.27.12 accepts a third member now. Next: `etcdduet expand` on 10.112.27.11.
+  ok    expand on a: exit 0, PREPARED: both nodes accept a third member now. Next, on 10.112.27.13: `etcdduet up --role third --advertise 10.112.27.13 --peer 10.112.27.11 --secret-file FILE`
+  | node up as third member (learner) of 10.112.27.11 in 13676 ms; caught up to raft index 35, revision 18, 2346 ms after its container started
+  ok    status on a: exit 0, an expansion is under way          10.112.27.13 is to be the third member. `etcdduet expand` on 10.112.27.12 names the next step
+  ok    expand on b: exit 1, REFUSED a copy is still behind the leader after 3 s: it does not get what is written now
+  ok    the lead goes on accepting writes
+  -- the follow is lost on the way: back to the pair from the lead, then another try with another file
+  ok    rejoin on b: exit 1, etcdduet: an expansion to three members is under way. Finish it or take it back with `etcdduet expand --rollback`.
+  ok    and the follow was not stopped
+  ok    expand on a: exit 0, ROLLED BACK: 10.112.27.13 was removed from the cluster and its etcd stops by itself. 10.112.27.11 and 10.112.27.12 are the pair they were.
+  ok    up on c: exit 1, guard: this machine is not a member of the peer's cluster: the expansion was rolled back. For another try prepare both nodes with `etcdduet expand` and run `etcdduet rejoin --yes` here
+  ok    a new follow with etcd's default limit of one learner ends with a panic: "failed to update; member unknown"
+  ok    with the note, a new follow with an empty disk takes the place of the lost one, and status says HEALTHY
+  ok    expand on b: exit 0, PREPARED: 10.112.27.12 accepts a third member now. Next: `etcdduet expand` on 10.112.27.11.
+  -- the steps, each stopped at every point as a killed process would, and run again. A client writes all the while
+  b stopped at prepare-written: its container is running
+  b stopped at prepare-recorded: its container is running
+  b stopped at prepare-stopped: its container is exited
+  b stopped at prepare-started: its container is running
+  ok    expand on b: exit 0, PREPARED: 10.112.27.12 accepts a third member now. Next: `etcdduet expand` on 10.112.27.11.
+  a stopped at prepare-written: its container is running
+  a stopped at prepare-recorded: its container is running
+  a stopped at prepare-stopped: its container is exited
+  a stopped at prepare-started: its container is running
+  ok    expand on a: exit 0, PREPARED: both nodes accept a third member now. Next, on 10.112.27.13: `etcdduet up --role third --advertise 10.112.27.13 --peer 10.112.27.11 --secret-file FILE`
+  ok    switch on b: exit 1, etcdduet: an expansion to three members is under way. Finish it or take it back with `etcdduet expand --rollback`.
+  ok    the third machine stopped after it was added to the member list; the lead goes on
+  ok    the same command again removed that entry and made a new one, then stopped before its container
+  ok    up on c: exit 0, node up as third member in 13500 ms (follow (learner), etcd 3.7.4, revision 5854, raft index 5874, db 393.2 kB)
+  ok    settle on c: exit 0, this node answers as follow after 7111 ms (2 writes given to the lead to commit meanwhile)
+  ok    promote on c: exit 1, etcdduet: this is the third machine of an expansion, not one node of a pair; `promote` is not for it. See `etcdduet expand` on 10.112.27.12.
+  ok    verify on c: exit 0, IDENTICAL: 8067 keys at revision 8082 (keys, values, revisions and leases, 0.7 s)
+  ok    check on a: exit 1, reasons: membership_mismatch, lag_entries 0
+  ok    expand on b: exit 1, REFUSED 10.112.27.13 does not answer from here
+  -- back to the pair, and forward again
+  ok    expand on b: exit 0, ROLLED BACK: 10.112.27.13 was removed from the cluster and its etcd stops by itself. 10.112.27.11 and 10.112.27.12 are the pair they were.
+  ok    status says HEALTHY: the pair is what it was
+  ok    check on a: exit 0, reasons: -, lag_entries 0
+  ok    expand on b: exit 0, PREPARED: 10.112.27.12 accepts a third member now. Next: `etcdduet expand` on 10.112.27.11.
+  ok    expand on a: exit 0, PREPARED: both nodes accept a third member now. Next, on 10.112.27.13: `etcdduet up --role third --advertise 10.112.27.13 --peer 10.112.27.11 --secret-file FILE`
+  ok    neither of them had to be restarted again
+  the third machine's container after the rollback: exited
+  ok    rejoin on c: exit 0, REJOINED in 18419 ms: this node follows 10.112.27.11 (generation 1); caught up to revision 11507 9002 ms after its container started
+  -- the last step
+  ok    expand on a: exit 1, Nothing changed: the last step runs on 10.112.27.12.
+  ok    stopped after it wrote its own new role: B is still a learner
+  stopped between the two promotions: A is lead, B is voter, C is follow
+  ok    status on a: exit 1, members                            TWO VOTING MEMBERS: an `expand` or a `switch` stopped half way. Either node failing now stops all writes. Run `etcdduet expand` to see which, and finish it   <--
+  ok    status on b: exit 1, members                            the expansion to three voting members is not finished: run `etcdduet expand` here   <--
+  ok    promote on b: exit 1, etcdduet: this node is one of three voting members. They elect a leader by themselves, and `promote` is not for them.
+  ok    with the lead killed now, two voters are one too few: Error: context deadline exceeded
+  ok    expand on b: exit 1, etcdduet: the peer does not answer: Failed to get the status of endpoint https://10.112.27.11:2379 (context deadline exceeded)
+  ok    up on a: exit 0, guard: this cluster has more than one voting member now: alone this node accepts no write, so it may start
+  ok    all three vote. With C killed before that was recorded, the same command still records it
+  ok    up on c: exit 0, guard: this cluster has more than one voting member now: alone this node accepts no write, so it may start
+  ok    expand on b: exit 0, Done: this node is one of three voting members, and is recorded as one.
+  ok    expand on a: exit 0, Done: this node is one of three voting members, and is recorded as one.
+  ok    expand on c: exit 0, Done: this node is one of three voting members, and is recorded as one.
+  ok    status on a: exit 0, HEALTHY
+  ok    check on a: exit 0, reasons: -, lag_entries 0
+  ok    status on b: exit 0, HEALTHY
+  ok    check on b: exit 0, reasons: -, lag_entries 0
+  ok    status on c: exit 0, HEALTHY
+  ok    check on c: exit 0, reasons: -, lag_entries 0
+  ok    no acknowledged write is missing. a: 0 of 13154 missing;b: 0 of 13154 missing;c: 0 of 13154 missing;
+  the client: 13154 acknowledged, 126 failed requests, longest gap 23451.7 ms (the lead was stopped and started several times and killed once, on purpose)
+  ok    the cluster ID did not change
+  ok    a key from before is on C at its old revision 4
+  ok    verify on a: exit 0, IDENTICAL: 13158 keys at revision 13192 (keys, values, revisions and leases, 0.9 s)
+  ok    verify on c: exit 0, IDENTICAL: 13158 keys at revision 13192 (keys, values, revisions and leases, 1.0 s)
+  ok    status on b: exit 1, peer port of 10.112.27.13          not reached from this host, although its client port answers. Members that cannot reach each other cannot elect a leader (behind NAT: `etcdduet expand --other-probe HOST:PORT`)   <--
+  ok    check on b: exit 1, reasons: other_port_unreachable, lag_entries 0
+  ok    check on b: exit 0, reasons: -, lag_entries 0
+  ok    expand on b: exit 1, etcdduet: the expansion is finished; there is no way back
+  ok    switch on a: exit 1, etcdduet: this node is one of three voting members. They elect a leader by themselves, and `switch` is not for them.
+  ok    rejoin on a: exit 1, etcdduet: this node is one of three voting members. They elect a leader by themselves, and `rejoin` is not for them.
+  (e24 took 436 s)
+
+passed 107, failed 0, in 934 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 54
+exit 0

@@ -54,7 +54,7 @@ start_learner() {
   local rc=0
   ETCDDUET_TEST_NO_NUDGE=1 Eb up --wait 0 >"$WORK/start-learner.log" 2>&1 || rc=$?
   if [ "$rc" -gt 1 ] || [ "$(state b)" != running ]; then
-    bad "learner did not start (rc=$rc)"
+    bad "learner did not start (rc=$rc, container $(state b))"; ind < "$WORK/start-learner.log"
     return 1
   fi
 }
@@ -876,7 +876,7 @@ cut_peer_port() {
 }
 
 e22() { echo "== e22 only the peer port is cut: both nodes still answer their clients"
-  local i n client_pid
+  local i n client_pid out gen
   fresh || return
   own_peer_cert || return 1
   expect_check a 0 -
@@ -889,7 +889,11 @@ e22() { echo "== e22 only the peer port is cut: both nodes still answer their cl
   cut_peer_port || return 1
   [ "$(role a)" = lead ] && [ "$(role b)" = follow ] && ok "both client ports answer, and the learner still names its leader (term $(sf b raftTerm), the lead's $(sf a raftTerm))" || bad "roles after the cut: A=$(role a), B=$(role b)"
   expect_check a 0 -
-  echo "  (nothing was written since the cut: the follow lacks nothing, and check cannot see the cut)"
+  echo "  (nothing was written since the cut: the follow lacks nothing, and check cannot see the cut. \`switch\` writes its marker and waits for it)"
+  gen=$(q a get --print-value-only "$K_GEN" | line)
+  expect b 1 "a write on the lead did not arrive here" switch --timeout 3
+  out=$(q a --command-timeout=5s put cut/1 v | line); n=$(q a get __etcdduet__/switch --count-only -w fields | sed -n 's/^"Count" : //p')
+  [ "$out $n $(role a) $(role b)" = "OK 0 lead follow" ] && [ "$(q a get --print-value-only "$K_GEN" | line)" = "$gen" ] && ok "and nothing was changed: A leads and takes writes, B follows, no trace of a switch" || bad "after the refused switch: a write on A: $out; switch keys: $n; A=$(role a) B=$(role b)"
   for i in 1 2 3 4 5 6 7 8 9 10; do q a put "stranded/$i" 1 >/dev/null; done
   sleep 2
   n=$(q b get --consistency=s --prefix stranded/ --count-only -w fields | sed -n 's/^"Count" : //p')
@@ -901,6 +905,7 @@ e22() { echo "== e22 only the peer port is cut: both nodes still answer their cl
   expect_check a 0 -
   expect_check b 0 -
   check "verify says IDENTICAL" Ea verify --wait 20
+  expect b 0 "leads generation 2 now" switch
 }
 
 e23() { echo "== e23 salvage a directory that two promotes left behind"

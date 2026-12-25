@@ -207,7 +207,7 @@ To try a partition on a disposable pair, run
 | `check [--json] [--max-lag-entries N]` | Read-only replication checks. Also accepts `--prometheus`. | 0 healthy, 1 degraded |
 | `status [--json]` | Roles, generation, lag, a marker write timed to the follow, certificate expiry, old directories | 0 HEALTHY, 1 DEGRADED |
 | `verify [--keys-only] [--prefix P] [--min-keys N] [--hash] [--json]` | [Wait for the initial high-water mark](docs/operations.md#verification-during-replication-lag) and compare at a fixed revision | 0 identical, 1 different or behind, 2 check failed |
-| `switch` | Planned exchange of roles. Run on the follow: it becomes the lead; then `rejoin --yes` on the old lead | 0 done, 1 refused or stopped half way |
+| `switch` | Planned exchange of roles. Run on the follow: it waits until a write on the lead has arrived, then it becomes the lead; after that `rejoin --yes` on the old lead | 0 done, 1 refused or stopped half way |
 | `promote --plan [--from-db]` | Review [the candidate and confirmation procedure](docs/recovery.md) after fencing the voter | 0 plan created, 1 refused |
 | `rejoin [--yes] [--fresh]` | Make this node the follow of the peer on a new directory; the old one is kept | 0 joined, 1 nothing changed |
 | `expand [--other HOST]` | Check whether the pair can become [three voting members](docs/three-members.md) and name the next step. Writes one marker key, as `status` does, and changes nothing else | 0 every check passed, 1 refused |
@@ -243,7 +243,7 @@ Measured on the test rig; the numbers are from
 | The old lead runs again after isolation is broken | Two clusters, both accept writes. When the link returns they refuse each other ("cluster ID mismatch") and nothing merges ([e08](docs/scenarios.md#e08)) | Pause writes, back up both copies, reconcile acknowledgements and review `rejoin` on the losing side |
 | Both servers lose power | The follow starts; the lead starts once the follow's etcd is running ([e09](docs/scenarios.md#e09)) | Start both, or `up --wait-peer SECONDS` on the lead |
 | The lead's data volume is empty after a restart | etcd refuses to start rather than come up as a new, empty cluster ([e09](docs/scenarios.md#e09)) | Fence the voter and review [manual recovery](docs/recovery.md) and `rejoin` |
-| Planned work on the lead's server | `switch` on the follow: 0.4 s (up to 7.4 s when the follow had only just reconnected), no acknowledged write lost, a client saw a pause of about 0.1 s ([e10](docs/scenarios.md#e10)) | `switch` on the follow, `rejoin --yes` on the old lead, point clients at the new lead |
+| Planned work on the lead's server | `switch` on the follow: 0.7 to 1.1 s on a busy laptop (4 to 16 s when the follow had only just reconnected, and one of 72 such tries [stopped half way](docs/scenarios.md#e11)), no acknowledged write lost, a client saw a pause of about 0.1 s ([e10](docs/scenarios.md#e10)) | `switch` on the follow, `rejoin --yes` on the old lead, point clients at the new lead |
 | Three members after `expand`: one is lost | The other two go on. With the leader killed, a client with a timeout of 1 s could not write for a median of 1.4 s, at most 1.8 s, in 10 runs. With a longer timeout it can take as long as that ([e25](docs/scenarios.md#e25)) | Bring it back with `up` |
 | Three members: two are lost | No writes until a second one is back ([e25](docs/scenarios.md#e25)) | Start one of them |
 

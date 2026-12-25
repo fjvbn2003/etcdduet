@@ -164,9 +164,11 @@ While both servers are up, on the **follow** (server 2):
 etcdduet switch
 ```
 
-Server 2 takes the leadership. No acknowledged write is lost; a client sees
-a pause of well under a second and a refused request or two that it must
-retry on the new lead ([docs/scenarios.md](../docs/scenarios.md#e10)). The
+Server 2 waits until a write on the lead has arrived, and then takes the
+leadership. If it says "nothing changed: a write on the lead did not arrive
+here", check the connection on port 2380 first. No acknowledged write is
+lost; a client sees a pause of well under a second and a refused request or
+two that it must retry on the new lead ([docs/scenarios.md](../docs/scenarios.md#e10)). The
 old lead is removed from the cluster and its etcd stops by itself. Bring it
 back as the follow, on server 1:
 

@@ -166,6 +166,7 @@ class ManualSwitch(unittest.TestCase):
         self.initial = [dict(id=11, learner=True), dict(id=22, learner=False)]
         self.local = dict(self.me, learner=False, role="lead", is_leader=True, leader=11, term=5)
         self.remote = dict(self.peer, role="voter", is_leader=False, leader=11, term=5)
+        self.log = {"peer": 10, "local": 10}    # the lead's last entry after the marker, and what this node applied
 
     def run_switch(self, reads, membership):
         def sample(*args, **kwargs):
@@ -182,9 +183,37 @@ class ManualSwitch(unittest.TestCase):
             "members": listing,
             "gen_record": lambda *args: self.record,
             "say": lambda *args: None,
-            "facts": lambda *args: self.local,
+            "facts": lambda _, where, *args: dict(self.local, raft_index=self.log[where], applied=self.log[where]),
         }), mock.patch("sys.stderr"):
             return self.cmd(self.args)
+
+    def written(self):
+        return [c[0][1:-1] for c in self.node.ctl.call_args_list]
+
+    def test_refuse_a_follow_that_a_new_write_does_not_reach(self):
+        # On an idle pair with a cut peer port both show the same revision, and one more vote would stop all writes.
+        self.log["local"] = 9
+        with self.assertRaises(SystemExit):
+            self.run_switch([(self.me, self.peer), (self.local, self.remote)], [self.initial, self.voters])
+        self.assertEqual(self.written(), [("put", "--", tool["KEY_MARK"])])
+        self.node.save.assert_not_called()
+
+    def test_refuse_when_the_lead_accepts_no_write(self):
+        self.node.ctl.side_effect = tool["EtcdError"]("peer", "context deadline exceeded")
+        with self.assertRaises(SystemExit):
+            self.run_switch([(self.me, self.peer)], [self.initial])
+        self.assertEqual(self.written(), [("put", "--", tool["KEY_MARK"])])
+        self.node.save.assert_not_called()
+
+    def test_finish_with_two_voters_without_asking_for_the_marker(self):
+        # Stopped after the promotion, and stopped after the transfer. This node votes: a refusal would not help it.
+        self.log["local"] = 9
+        for me, peer in ((dict(self.me, learner=False, role="voter"), self.peer), (self.local, self.remote)):
+            self.node.reset_mock()
+            with self.subTest(me=me["role"]):
+                self.assertEqual(self.run_switch([(me, peer), (self.local, self.remote)], [self.voters]), 0)
+                self.assertNotIn(("put", "--", tool["KEY_MARK"]), self.written())
+                self.assertEqual(self.node.ctl.call_args_list[-2][0][1:3], ("member", "remove"))
 
     def test_refuse_unguarded_member_before_recording_intent(self):
         self.node.check_switch_launch.side_effect = SystemExit(1)

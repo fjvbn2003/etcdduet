@@ -201,7 +201,7 @@ bin/etcdduet check --prometheus --max-lag-entries 100
 | `check [--json] [--max-lag-entries N]` | 읽기 전용 복제 상태 점검. `--prometheus` 출력도 지원합니다. | 0 정상, 1 이상 |
 | `status [--json]` | 역할, 세대, 지연, follow 까지 잰 표시 쓰기, 인증서 만료일, 옛 디렉터리 | 0 HEALTHY, 1 DEGRADED |
 | `verify [--keys-only] [--prefix P] [--min-keys N] [--hash] [--json]` | [최초 관측한 최신 리비전](docs/operations.ko.md#verify-lag)까지 복제된 뒤 같은 리비전에서 비교 | 0 일치, 1 차이 또는 지연, 2 확인 실패 |
-| `switch` | 계획된 역할 교대. follow 에서 실행하면 그 노드가 lead 가 됩니다. 그다음 옛 lead 에서 `rejoin --yes` | 0 끝남, 1 거절 또는 중간에 멈춤 |
+| `switch` | 계획된 역할 교대. follow 에서 실행하면 lead 에 쓴 값이 도착하는지 먼저 확인한 뒤 그 노드가 lead 가 됩니다. 그다음 옛 lead 에서 `rejoin --yes` | 0 끝남, 1 거절 또는 중간에 멈춤 |
 | `promote --plan [--from-db]` | 이전 주 노드를 격리한 후 [승격 계획과 승인 절차](docs/recovery.ko.md)를 검토합니다 | 0 계획 생성, 1 거부 |
 | `rejoin [--yes] [--fresh]` | 이 노드를 새 디렉터리에서 상대의 follow 로 만듭니다. 옛 디렉터리는 남깁니다 | 0 합류, 1 바뀐 것 없음 |
 | `expand [--other HOST]` | 이 쌍이 [투표 멤버 셋](docs/three-members.ko.md)이 될 수 있는지 검사하고 다음 단계를 알려 줍니다. `status`처럼 표시용 키 하나를 쓰는 것 말고는 바꾸지 않습니다 | 0 검사 모두 통과, 1 거절 |
@@ -236,7 +236,7 @@ bin/etcdduet check --prometheus --max-lag-entries 100
 | 이전 주 노드의 격리를 풀어 두 클러스터가 실행됨 | 클러스터가 둘이 되고 둘 다 쓰기를 받습니다. 회선이 돌아오면 서로를 거절하고("cluster ID mismatch") 아무것도 합쳐지지 않습니다([e08](docs/scenarios.md#e08)) | 쓰기 중지, 양쪽 백업, 차이와 승인 기록 대조 후 기준이 아닌 쪽에서 `rejoin` 검토 |
 | 두 서버 모두 전원이 나감 | follow 가 뜨고, follow 의 etcd 가 돌기 시작하면 lead 가 뜹니다([e09](docs/scenarios.md#e09)) | 둘 다 띄우거나, lead 에서 `up --wait-peer 초` |
 | 재시작해 보니 lead 의 자료 볼륨이 비어 있음 | etcd 는 새 빈 클러스터로 뜨지 않고 시작을 거절합니다([e09](docs/scenarios.md#e09)) | 상대 격리 후 [수동 복구](docs/recovery.ko.md)와 `rejoin` 검토 |
-| lead 서버의 계획된 작업 | follow 에서 `switch`: 0.4초(follow 가 막 다시 붙은 직후에는 최대 7.4초), 응답받은 쓰기는 하나도 잃지 않았고, 클라이언트가 본 멈춤은 약 0.1초([e10](docs/scenarios.md#e10)) | follow 에서 `switch`, 옛 lead 에서 `rejoin --yes`, 클라이언트를 새 lead 로 돌립니다 |
+| lead 서버의 계획된 작업 | follow 에서 `switch`: 다른 작업으로 바쁜 노트북에서 0.7~1.1초(follow 가 막 다시 붙은 직후에는 4~16초였고, 그런 시도 72번 가운데 한 번은 [중간에 멈췄습니다](docs/scenarios.md#e11)), 응답받은 쓰기는 하나도 잃지 않았고, 클라이언트가 본 멈춤은 약 0.1초([e10](docs/scenarios.md#e10)) | follow 에서 `switch`, 옛 lead 에서 `rejoin --yes`, 클라이언트를 새 lead 로 돌립니다 |
 | `expand` 뒤 멤버 셋 가운데 하나를 잃음 | 나머지 둘이 이어 갑니다. 리더를 강제 종료했을 때 타임아웃을 1초로 둔 클라이언트가 쓰지 못한 시간은 10회에서 중앙값 1.4초, 최대 1.8초였습니다. 타임아웃이 더 길면 그만큼 길어질 수 있습니다([e25](docs/scenarios.md#e25)) | `up` 으로 다시 띄웁니다 |
 | 멤버 셋 가운데 둘을 잃음 | 두 번째 멤버가 돌아올 때까지 쓰기가 멈춥니다([e25](docs/scenarios.md#e25)) | 둘 중 하나를 띄웁니다 |
 

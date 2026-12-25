@@ -2186,6 +2186,16 @@ def cmd_switch(args):
     # a switch to this node that stopped half way has already written its generation
     gen = int(rec.get("gen") or st.get("gen") or 1) + (0 if rec.get("lead") == node.member() and rec.get("how") == "switch" else 1)
     t0 = time.monotonic()
+    if me["learner"]:
+        # The same proof as in `expand`, before the first change. A switch that stopped with two voters needs no
+        # second one: this node votes already, and only finishing helps.
+        try:
+            arrived = caught_up(node, ["local"], marked(node, "peer"), args.timeout)
+        except EtcdError as e:
+            die("nothing changed: could not write the marker on the lead (%s)" % e, 1)
+        if not arrived:
+            die("nothing changed: a write on the lead did not arrive here within %g s. This node is still catching up, or the "
+                "peer port\n  between the two is cut. With its vote the pair would accept no write. See `etcdduet status`." % args.timeout, 1)
 
     def patiently(what, *argv):
         change_members(node, what, args.timeout, *argv)

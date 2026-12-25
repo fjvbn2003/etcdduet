@@ -39,6 +39,15 @@ While the version is 0.x, any release may change commands, options or output.
   after a second promotion, [check that directory again](docs/recovery.md#what-only-an-old-directory-holds)
   before removing it. Use the new version on both nodes: a promotion or
   switch by the old one drops the history again.
+- `switch` could leave a pair that accepts no write. When only the peer port
+  was cut and nothing had been written since, the follow looked in sync and
+  was promoted, and two voting members that cannot reach each other stop all
+  writes. Now `switch` first writes the marker key on the lead and waits, up
+  to `--timeout`, until this node has it. If it does not arrive, `switch`
+  refuses before it changes anything, and the lead goes on taking writes. A
+  switch that stopped with two voting members is finished without this check.
+  `promote` does not have this fault: it never adds a vote to the lead's
+  cluster.
 - `check` reports `replication_stalled` when the follow is behind and applies
   nothing for `--timeout` seconds. Until now a cut peer port left `check`
   HEALTHY. Such a check takes up to `--timeout` longer. The JSON schema stays

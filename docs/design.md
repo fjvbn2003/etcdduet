@@ -350,7 +350,7 @@ Limits:
 `switch` makes the node it runs on the lead. It is run on the follow:
 
 ```text
-intent key -> member promote (this node becomes a voter) -> move-leader to this node -> generation record
+marker key arrives here -> intent key -> member promote (this node becomes a voter) -> move-leader to this node -> generation record
            -> this node's state file says "lead" -> member remove (the old lead) -> the old lead's etcd stops itself
 ```
 
@@ -381,9 +381,29 @@ connected ("etcdserver: unhealthy cluster") and while a learner is behind
 ("can only promote a learner member which is in sync with leader"). `switch`
 waits for both, up to `--timeout`.
 
+### A write has to arrive before the vote
+
+etcd's own check is not enough on an idle pair. A learner whose peer
+connection is cut still answers its clients, names its leader and lacks
+nothing, and etcd accepts its promotion, because the lead alone is still the
+quorum for it. From then on two voters are needed and one of them is not
+reached, so no node accepts a write. So `switch` first writes the marker key
+on the lead and waits until this node has applied it, as [`expand`](#expand)
+does. If it does not arrive within `--timeout`, `switch` exits 1 before it
+writes its intent key. Only the marker is new then, the
+lead still takes writes, and the generation is the old one (e22).
+
+The check is for a learner only. When an earlier `switch` stopped after the
+promotion, this node votes already and refusing would keep the pair in the
+fragile state. An earlier one that stopped before the promotion left the
+intent key and a learner. Then the check runs again.
+
+A connection that is cut in the moment between the marker and the promotion
+is not caught.
+
 ### Identity checks during an operator switch
 
-Before writing intent, `switch` checks for two distinct member IDs, a single
+Before writing anything, `switch` checks for two distinct member IDs, a single
 cluster, one agreed leader, no endpoint alarms and an exact membership list.
 An extra member or a stale endpoint stops the operation. During a transfer
 both voters must report the requested leader in the same Raft term and

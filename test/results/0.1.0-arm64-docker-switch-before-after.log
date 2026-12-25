@@ -1,0 +1,715 @@
+Put together from several logs. "old code" is commit 6d2bda0, before `switch` waited for a write; "new code" is the same with that change. The line that names a test run was left out of each.
+
+######## e10, old code, try 1
+etcdduet scenarios, 2026-12-25T13:51:47Z
+  | etcdduet 0.1.0
+  | python 3.9.6, Darwin 25.5.0 arm64
+  | runtime docker: client 29.7.2, server 29.7.2 linux/arm64
+  | image gcr.io/etcd-development/etcd:v3.7.4: id sha256:47d217be8ec4ca943954b5f4bf8029ee9bc0ffb05fbe2a44d579a1f640e03ed4, linux/arm64, 21.0 MB
+  | image digest gcr.io/etcd-development/etcd@sha256:47d217be8ec4ca943954b5f4bf8029ee9bc0ffb05fbe2a44d579a1f640e03ed4
+  | etcd in the image: etcd Version: 3.7.4; Git SHA: 2e8a5c9; Go Version: go1.26.11; Go OS/Arch: linux/arm64
+  | GNU bash, version 3.2.57(1)-release (arm64-apple-darwin25)
+  | openssl on the host (used by `etcdduet secret`): LibreSSL 3.3.6
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 6
+== e10 planned switch (always run on the node that takes over)
+  ok    switch on the lead is refused and changes nothing: etcdduet: this node is the lead already. `switch` makes the node it runs on the lead: run it on 10.112.27.12.
+  | switched in 534 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 114 ms, leadership moved after 401 ms; two voting members for 420 ms)
+  | The old lead was removed from the cluster and its etcd stops by itself. Run `etcdduet rejoin --yes` on 10.112.27.11
+  | to bring it back as the follow. Until then this node has no copy elsewhere.
+  ok    switch on the follow under load: B leads
+  client (it retries a refused write on the other node): 9366 writes acknowledged, 1 refused: "500 raft proposal dropped"; longest gap between two acknowledgements 107.8 ms (normally 0.96 ms)
+  ok    all 9366 acknowledged writes are on the new lead
+  ok    the old lead was removed and its etcd stopped by itself (container: exited): "msg":"data-dir used by this member must be removed"
+  ok    status on the new lead says DEGRADED until the other node rejoins
+  ok    `up` on the old lead is refused: guard: the peer leads generation 2 (cluster 6825571aa2aa0d2) since 2026-12-25T13:52:04Z; this node holds generation 1 (cluster 6825571aa2aa0d2). Starting it would bring back an old cluster next to the new one. Run `etcdd
+  ok    a direct docker start left the same member a stopped
+  | REJOINED in 10409 ms: this node follows 10.112.27.12 (generation 2); caught up to revision 9394 7590 ms after its container started
+  ok    rejoin --yes on the old lead brings it back as the follow (12038 ms for the command)
+  ok    verify says IDENTICAL
+  -- switch back straight after that join (etcd calls the cluster unhealthy for the first seconds), under load
+  | switched in 541 ms: this node (10.112.27.11) leads generation 3 now (in sync and promoted after 117 ms, leadership moved after 400 ms; two voting members for 424 ms)
+  ok    switch on A: A leads again
+  client: 9306 acknowledged, 1 refused; longest gap 135.4 ms
+  ok    all 9306 acknowledged writes are on the new lead
+  ok    verify says IDENTICAL
+  -- four more round trips' worth, no client writing: the follow switches, the old lead rejoins, 6 s later the other way
+  time from the command until the old lead was removed, and in brackets how long there were two voting members (ms): 504(393) 527(396) 528(391) 494(386)
+  ok    the pair is HEALTHY after six switches
+  ok    both members restarted through up: the roles are as they were (A=lead B=follow)
+  -- switch when the two nodes cannot see each other
+  | etcdduet: switch needs both nodes: peer 10.112.27.11: Failed to get the status of endpoint https://10.112.27.11:2379 (context deadline exceeded)
+  |   If the lead is gone for good, run `etcdduet promote` on the follow.
+  ok    switch on the follow refuses and changes nothing
+  (e10 took 138 s)
+
+passed 15, failed 0, in 139 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 8
+
+######## e10, new code, try 1
+etcdduet scenarios, 2026-12-25T13:54:07Z
+  | etcdduet 0.1.0
+  | python 3.9.6, Darwin 25.5.0 arm64
+  | runtime docker: client 29.7.2, server 29.7.2 linux/arm64
+  | image gcr.io/etcd-development/etcd:v3.7.4: id sha256:47d217be8ec4ca943954b5f4bf8029ee9bc0ffb05fbe2a44d579a1f640e03ed4, linux/arm64, 21.0 MB
+  | image digest gcr.io/etcd-development/etcd@sha256:47d217be8ec4ca943954b5f4bf8029ee9bc0ffb05fbe2a44d579a1f640e03ed4
+  | etcd in the image: etcd Version: 3.7.4; Git SHA: 2e8a5c9; Go Version: go1.26.11; Go OS/Arch: linux/arm64
+  | GNU bash, version 3.2.57(1)-release (arm64-apple-darwin25)
+  | openssl on the host (used by `etcdduet secret`): LibreSSL 3.3.6
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 8
+== e10 planned switch (always run on the node that takes over)
+  ok    switch on the lead is refused and changes nothing: etcdduet: this node is the lead already. `switch` makes the node it runs on the lead: run it on 10.112.27.12.
+  | switched in 728 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 313 ms, leadership moved after 602 ms; two voting members for 415 ms)
+  | The old lead was removed from the cluster and its etcd stops by itself. Run `etcdduet rejoin --yes` on 10.112.27.11
+  | to bring it back as the follow. Until then this node has no copy elsewhere.
+  ok    switch on the follow under load: B leads
+  client (it retries a refused write on the other node): 8314 writes acknowledged, 1 refused: "0 RemoteDisconnected: Remote end closed connection without response"; longest gap between two acknowledgements 118.1 ms (normally 1.02 ms)
+  ok    all 8314 acknowledged writes are on the new lead
+  ok    the old lead was removed and its etcd stopped by itself (container: exited): "msg":"data-dir used by this member must be removed"
+  ok    status on the new lead says DEGRADED until the other node rejoins
+  ok    `up` on the old lead is refused: guard: the peer leads generation 2 (cluster eafdac58223478c5) since 2026-12-25T13:54:26Z; this node holds generation 1 (cluster eafdac58223478c5). Starting it would bring back an old cluster next to the new one. Run `etc
+  ok    a direct docker start left the same member a stopped
+  | REJOINED in 10490 ms: this node follows 10.112.27.12 (generation 2); caught up to revision 8343 7665 ms after its container started
+  ok    rejoin --yes on the old lead brings it back as the follow (12256 ms for the command)
+  ok    verify says IDENTICAL
+  -- switch back straight after that join (etcd calls the cluster unhealthy for the first seconds), under load
+  | switched in 695 ms: this node (10.112.27.11) leads generation 3 now (in sync and promoted after 282 ms, leadership moved after 581 ms; two voting members for 413 ms)
+  ok    switch on A: A leads again
+  client: 8003 acknowledged, 1 refused; longest gap 114.1 ms
+  ok    all 8003 acknowledged writes are on the new lead
+  ok    verify says IDENTICAL
+  -- four more round trips' worth, no client writing: the follow switches, the old lead rejoins, 6 s later the other way
+  time from the command until the old lead was removed, and in brackets how long there were two voting members (ms): 680(397) 917(591) 674(386) 744(446)
+  ok    the pair is HEALTHY after six switches
+  ok    both members restarted through up: the roles are as they were (A=lead B=follow)
+  -- switch when the two nodes cannot see each other
+  | etcdduet: switch needs both nodes: peer 10.112.27.11: Failed to get the status of endpoint https://10.112.27.11:2379 (context deadline exceeded)
+  |   If the lead is gone for good, run `etcdduet promote` on the follow.
+  ok    switch on the follow refuses and changes nothing
+  (e10 took 159 s)
+
+passed 15, failed 0, in 161 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 30
+
+######## e10, old code, try 2
+etcdduet scenarios, 2026-12-25T13:56:49Z
+  | etcdduet 0.1.0
+  | python 3.9.6, Darwin 25.5.0 arm64
+  | runtime docker: client 29.7.2, server 29.7.2 linux/arm64
+  | image gcr.io/etcd-development/etcd:v3.7.4: id sha256:47d217be8ec4ca943954b5f4bf8029ee9bc0ffb05fbe2a44d579a1f640e03ed4, linux/arm64, 21.0 MB
+  | image digest gcr.io/etcd-development/etcd@sha256:47d217be8ec4ca943954b5f4bf8029ee9bc0ffb05fbe2a44d579a1f640e03ed4
+  | etcd in the image: etcd Version: 3.7.4; Git SHA: 2e8a5c9; Go Version: go1.26.11; Go OS/Arch: linux/arm64
+  | GNU bash, version 3.2.57(1)-release (arm64-apple-darwin25)
+  | openssl on the host (used by `etcdduet secret`): LibreSSL 3.3.6
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 30
+== e10 planned switch (always run on the node that takes over)
+  ok    switch on the lead is refused and changes nothing: etcdduet: this node is the lead already. `switch` makes the node it runs on the lead: run it on 10.112.27.12.
+  | switched in 728 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 167 ms, leadership moved after 548 ms; two voting members for 561 ms)
+  | The old lead was removed from the cluster and its etcd stops by itself. Run `etcdduet rejoin --yes` on 10.112.27.11
+  | to bring it back as the follow. Until then this node has no copy elsewhere.
+  ok    switch on the follow under load: B leads
+  client (it retries a refused write on the other node): 4423 writes acknowledged, 1 refused: "500 raft: stopped"; longest gap between two acknowledgements 125.2 ms (normally 1.77 ms)
+  ok    all 4423 acknowledged writes are on the new lead
+  ok    the old lead was removed and its etcd stopped by itself (container: exited): "msg":"data-dir used by this member must be removed"
+  ok    status on the new lead says DEGRADED until the other node rejoins
+  ok    `up` on the old lead is refused: guard: the peer leads generation 2 (cluster c61d55f93d5e0e6e) since 2026-12-25T13:57:08Z; this node holds generation 1 (cluster c61d55f93d5e0e6e). Starting it would bring back an old cluster next to the new one. Run `etc
+  ok    a direct docker start left the same member a stopped
+  | REJOINED in 12763 ms: this node follows 10.112.27.12 (generation 2); caught up to revision 4451 8596 ms after its container started
+  ok    rejoin --yes on the old lead brings it back as the follow (14757 ms for the command)
+  ok    verify says IDENTICAL
+  -- switch back straight after that join (etcd calls the cluster unhealthy for the first seconds), under load
+  | switched in 917 ms: this node (10.112.27.11) leads generation 3 now (in sync and promoted after 239 ms, leadership moved after 720 ms; two voting members for 678 ms)
+  ok    switch on A: A leads again
+  client: 2489 acknowledged, 1 refused; longest gap 137.3 ms
+  ok    all 2489 acknowledged writes are on the new lead
+  ok    verify says IDENTICAL
+  -- four more round trips' worth, no client writing: the follow switches, the old lead rejoins, 6 s later the other way
+  time from the command until the old lead was removed, and in brackets how long there were two voting members (ms): 647(505) 582(452) 577(449) 563(436)
+  ok    the pair is HEALTHY after six switches
+  ok    both members restarted through up: the roles are as they were (A=lead B=follow)
+  -- switch when the two nodes cannot see each other
+  | etcdduet: switch needs both nodes: peer 10.112.27.11: Failed to get the status of endpoint https://10.112.27.11:2379 (context deadline exceeded)
+  |   If the lead is gone for good, run `etcdduet promote` on the follow.
+  ok    switch on the follow refuses and changes nothing
+  (e10 took 196 s)
+
+passed 15, failed 0, in 199 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 27
+
+######## e10, new code, try 2
+etcdduet scenarios, 2026-12-25T14:00:09Z
+  | etcdduet 0.1.0
+  | python 3.9.6, Darwin 25.5.0 arm64
+  | runtime docker: client 29.7.2, server 29.7.2 linux/arm64
+  | image gcr.io/etcd-development/etcd:v3.7.4: id sha256:47d217be8ec4ca943954b5f4bf8029ee9bc0ffb05fbe2a44d579a1f640e03ed4, linux/arm64, 21.0 MB
+  | image digest gcr.io/etcd-development/etcd@sha256:47d217be8ec4ca943954b5f4bf8029ee9bc0ffb05fbe2a44d579a1f640e03ed4
+  | etcd in the image: etcd Version: 3.7.4; Git SHA: 2e8a5c9; Go Version: go1.26.11; Go OS/Arch: linux/arm64
+  | GNU bash, version 3.2.57(1)-release (arm64-apple-darwin25)
+  | openssl on the host (used by `etcdduet secret`): LibreSSL 3.3.6
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 27
+== e10 planned switch (always run on the node that takes over)
+  ok    switch on the lead is refused and changes nothing: etcdduet: this node is the lead already. `switch` makes the node it runs on the lead: run it on 10.112.27.12.
+  | switched in 729 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 335 ms, leadership moved after 617 ms; two voting members for 395 ms)
+  | The old lead was removed from the cluster and its etcd stops by itself. Run `etcdduet rejoin --yes` on 10.112.27.11
+  | to bring it back as the follow. Until then this node has no copy elsewhere.
+  ok    switch on the follow under load: B leads
+  client (it retries a refused write on the other node): 7064 writes acknowledged, 1 refused: "500 raft: stopped"; longest gap between two acknowledgements 103.4 ms (normally 1.22 ms)
+  ok    all 7064 acknowledged writes are on the new lead
+  ok    the old lead was removed and its etcd stopped by itself (container: exited): "msg":"data-dir used by this member must be removed"
+  ok    status on the new lead says DEGRADED until the other node rejoins
+  ok    `up` on the old lead is refused: guard: the peer leads generation 2 (cluster e5d0c378651e751f) since 2026-12-25T14:00:34Z; this node holds generation 1 (cluster e5d0c378651e751f). Starting it would bring back an old cluster next to the new one. Run `etc
+  ok    a direct docker start left the same member a stopped
+  | REJOINED in 13224 ms: this node follows 10.112.27.12 (generation 2); caught up to revision 7093 7801 ms after its container started
+  ok    rejoin --yes on the old lead brings it back as the follow (16387 ms for the command)
+  ok    verify says IDENTICAL
+  -- switch back straight after that join (etcd calls the cluster unhealthy for the first seconds), under load
+  | switched in 661 ms: this node (10.112.27.11) leads generation 3 now (in sync and promoted after 276 ms, leadership moved after 549 ms; two voting members for 385 ms)
+  ok    switch on A: A leads again
+  client: 7691 acknowledged, 1 refused; longest gap 112.0 ms
+  ok    all 7691 acknowledged writes are on the new lead
+  ok    verify says IDENTICAL
+  -- four more round trips' worth, no client writing: the follow switches, the old lead rejoins, 6 s later the other way
+  time from the command until the old lead was removed, and in brackets how long there were two voting members (ms): 665(373) 957(497) 1096(647) 961(539)
+  ok    the pair is HEALTHY after six switches
+  ok    both members restarted through up: the roles are as they were (A=lead B=follow)
+  -- switch when the two nodes cannot see each other
+  | etcdduet: switch needs both nodes: peer 10.112.27.11: Failed to get the status of endpoint https://10.112.27.11:2379 (context deadline exceeded)
+  |   If the lead is gone for good, run `etcdduet promote` on the follow.
+  ok    switch on the follow refuses and changes nothing
+  (e10 took 192 s)
+
+passed 15, failed 0, in 195 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 55
+
+######## e22 with the new `switch` step, old code
+etcdduet scenarios, 2026-12-25T13:48:05Z
+  | etcdduet 0.1.0
+  | python 3.9.6, Darwin 25.5.0 arm64
+  | runtime docker: client 29.7.2, server 29.7.2 linux/arm64
+  | image gcr.io/etcd-development/etcd:v3.7.4: id sha256:47d217be8ec4ca943954b5f4bf8029ee9bc0ffb05fbe2a44d579a1f640e03ed4, linux/arm64, 21.0 MB
+  | image digest gcr.io/etcd-development/etcd@sha256:47d217be8ec4ca943954b5f4bf8029ee9bc0ffb05fbe2a44d579a1f640e03ed4
+  | etcd in the image: etcd Version: 3.7.4; Git SHA: 2e8a5c9; Go Version: go1.26.11; Go OS/Arch: linux/arm64
+  | GNU bash, version 3.2.57(1)-release (arm64-apple-darwin25)
+  | openssl on the host (used by `etcdduet secret`): LibreSSL 3.3.6
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 6
+== e22 only the peer port is cut: both nodes still answer their clients
+  ok    check on a: exit 0, reasons: -, lag_entries 0
+  ok    12 checks while a client wrote 1798 keys: no false alarm
+  ok    both client ports answer, and the learner still names its leader (term 3, the lead's 3)
+  ok    check on a: exit 0, reasons: -, lag_entries 0
+  (nothing was written since the cut: the follow lacks nothing, and check cannot see the cut. `switch` writes its marker and waits for it)
+  FAIL  switch --timeout 3 on b: expected exit 1 and 'a write on the lead did not arrive here', got exit 1
+  | etcdduet: switch stopped: switch: member identity changed or an endpoint reports an alarm
+  |   See `etcdduet status`; running `etcdduet switch` here again carries on from where it stopped.
+  FAIL  after the refused switch: a write on A: Error: context deadline exceeded; switch keys: ; A=voter B=follow
+  ok    none of ten acknowledged writes is on the follow
+  FAIL  check on a: {"healthy": false, "metrics": {"certificate_expiration_timestamp_seconds": 2113566486, "local_lead": 0}, "nodes": {"local": true, "peer": true}, "reasons": ["endpoint_error", "invalid_roles"], "schema": 1, "tool": "etcdduet"} (rc=1)
+  FAIL  check --max-lag-entries 100 on b: {"healthy": false, "metrics": {"certificate_expiration_timestamp_seconds": 2113566486, "local_lead": 0}, "nodes": {"local": true, "peer": true}, "reasons": ["endpoint_error", "invalid_roles"], "schema": 1, "tool": "etcdduet"} (rc=1)
+  ok    status says DEGRADED too
+  FAIL  check on a: {"healthy": false, "metrics": {"certificate_expiration_timestamp_seconds": 2113566486, "local_lead": 1}, "nodes": {"local": true, "peer": true}, "reasons": ["invalid_roles"], "schema": 1, "tool": "etcdduet"} (rc=1)
+  FAIL  check on b: {"healthy": false, "metrics": {"certificate_expiration_timestamp_seconds": 2113566486, "local_lead": 0}, "nodes": {"local": true, "peer": true}, "reasons": ["invalid_roles"], "schema": 1, "tool": "etcdduet"} (rc=1)
+  ok    verify says IDENTICAL
+  ok    switch on b: exit 0, switched in 3164 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 57 ms, leadership moved after 327 ms; two voting members for 3107 ms)
+  (e22 took 112 s)
+
+passed 8, failed 6, in 114 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 6
+
+######## e11, old code, try 1
+etcdduet scenarios, 2026-12-25T14:19:12Z
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 53
+== e11 the learner is behind: etcd refuses to make it a voter
+  member promote, the learner cut off and 3000 entries behind: Error: etcdserver: can only promote a learner member which is in sync with leader
+  ok    the refusal is the one the documentation gives
+  the same 0.3 s after the link came back: Error: etcdserver: can only promote a learner member which is in sync with leader
+  | switched in 10719 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 5880 ms, leadership moved after 6254 ms; two voting members for 4839 ms)
+  ok    switch on the follow, started while it was still catching up and the lead was taking writes: it waited and went through
+  (e11 took 45 s)
+
+passed 2, failed 0, in 48 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 54
+containers of other projects running on this host when the run ended: 54
+
+######## e11, new code, try 1
+etcdduet scenarios, 2026-12-25T14:20:01Z
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 54
+== e11 the learner is behind: etcd refuses to make it a voter
+  member promote, the learner cut off and 3000 entries behind: Error: etcdserver: can only promote a learner member which is in sync with leader
+  ok    the refusal is the one the documentation gives
+  the same 0.3 s after the link came back: Error: etcdserver: can only promote a learner member which is in sync with leader
+  | switched in 15873 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 6099 ms, leadership moved after 6454 ms; two voting members for 9774 ms)
+  ok    switch on the follow, started while it was still catching up and the lead was taking writes: it waited and went through
+  (e11 took 59 s)
+
+passed 2, failed 0, in 62 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 54
+containers of other projects running on this host when the run ended: 54
+
+######## e11, old code, try 2
+etcdduet scenarios, 2026-12-25T14:21:05Z
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 54
+== e11 the learner is behind: etcd refuses to make it a voter
+  member promote, the learner cut off and 3000 entries behind: Error: etcdserver: can only promote a learner member which is in sync with leader
+  ok    the refusal is the one the documentation gives
+  the same 0.3 s after the link came back: Error: etcdserver: can only promote a learner member which is in sync with leader
+  | switched in 5243 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 330 ms, leadership moved after 900 ms; two voting members for 4913 ms)
+  ok    switch on the follow, started while it was still catching up and the lead was taking writes: it waited and went through
+  (e11 took 37 s)
+
+passed 2, failed 0, in 40 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 48
+containers of other projects running on this host when the run ended: 48
+
+######## e11, new code, try 2
+etcdduet scenarios, 2026-12-25T14:21:47Z
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 50
+== e11 the learner is behind: etcd refuses to make it a voter
+  member promote, the learner cut off and 3000 entries behind: Error: etcdserver: can only promote a learner member which is in sync with leader
+  ok    the refusal is the one the documentation gives
+  the same 0.3 s after the link came back: Member c5b1bd5669df941f promoted in cluster a6680386f14aaaaf
+  | switched in 4457 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 77 ms, leadership moved after 681 ms; two voting members for 4380 ms)
+  ok    switch on the follow, started while it was still catching up and the lead was taking writes: it waited and went through
+  (e11 took 40 s)
+
+passed 2, failed 0, in 44 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 54
+containers of other projects running on this host when the run ended: 54
+
+######## e11, old code, try 3
+etcdduet scenarios, 2026-12-25T14:22:33Z
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 54
+== e11 the learner is behind: etcd refuses to make it a voter
+  member promote, the learner cut off and 3000 entries behind: Error: etcdserver: can only promote a learner member which is in sync with leader
+  ok    the refusal is the one the documentation gives
+  the same 0.3 s after the link came back: Member f435343ab4e2ae87 promoted in cluster de7298d29154686f
+  | switched in 5576 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 104 ms, leadership moved after 531 ms; two voting members for 5472 ms)
+  ok    switch on the follow, started while it was still catching up and the lead was taking writes: it waited and went through
+  (e11 took 40 s)
+
+passed 2, failed 0, in 43 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 48
+containers of other projects running on this host when the run ended: 48
+
+######## e11, new code, try 3
+etcdduet scenarios, 2026-12-25T14:23:18Z
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 48
+== e11 the learner is behind: etcd refuses to make it a voter
+  member promote, the learner cut off and 3000 entries behind: Error: etcdserver: can only promote a learner member which is in sync with leader
+  ok    the refusal is the one the documentation gives
+  the same 0.3 s after the link came back: Error: etcdserver: can only promote a learner member which is in sync with leader
+probe puts: 500 raft proposal dropped
+  | etcdduet: switch stopped: switch: the two voters did not confirm local leadership in the same term within 30 s (peer 10.112.27.11: rpc error: code = Unknown desc = etcdserver: request timed out, leader transfer took too long)
+  FAIL  switch after heal (rc=1): etcdduet: switch stopped: switch: the two voters did not confirm local leadership in the same term within 30 s (peer 10.112.27.11: rpc error: code = Unknown desc = etcdserver: request timed out, leader transfer took too long)
+  See `etcdduet status`; running `etcdduet switch` here again carries on from where it stopped.
+  (e11 took 79 s)
+
+passed 1, failed 1, in 83 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 41
+containers of other projects running on this host when the run ended: 41
+
+######## e11, old code, try 4
+etcdduet scenarios, 2026-12-25T14:50:42Z
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 68
+== e11 the learner is behind: etcd refuses to make it a voter
+  member promote, the learner cut off and 3000 entries behind: Error: etcdserver: can only promote a learner member which is in sync with leader
+  ok    the refusal is the one the documentation gives
+  the same 0.3 s after the link came back: Error: etcdserver: can only promote a learner member which is in sync with leader
+  | switched in 8146 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 3287 ms, leadership moved after 3735 ms; two voting members for 4859 ms)
+  ok    switch on the follow, started while it was still catching up and the lead was taking writes: it waited and went through
+  (e11 took 27 s)
+
+passed 2, failed 0, in 29 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 68
+containers of other projects running on this host when the run ended: 68
+
+######## e11, new code, try 4
+etcdduet scenarios, 2026-12-25T14:50:16Z
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 60
+== e11 the learner is behind: etcd refuses to make it a voter
+  member promote, the learner cut off and 3000 entries behind: Error: etcdserver: can only promote a learner member which is in sync with leader
+  ok    the refusal is the one the documentation gives
+  the same 0.3 s after the link came back: Member d71e2fab49c2a756 promoted in cluster 804bc304298a22e7
+  | switched in 4555 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 60 ms, leadership moved after 370 ms; two voting members for 4496 ms)
+  ok    switch on the follow, started while it was still catching up and the lead was taking writes: it waited and went through
+  (e11 took 23 s)
+
+passed 2, failed 0, in 25 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 68
+containers of other projects running on this host when the run ended: 68
+
+######## e11, old code, try 5
+etcdduet scenarios, 2026-12-25T14:51:38Z
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 68
+== e11 the learner is behind: etcd refuses to make it a voter
+  member promote, the learner cut off and 3000 entries behind: Error: etcdserver: can only promote a learner member which is in sync with leader
+  ok    the refusal is the one the documentation gives
+  the same 0.3 s after the link came back: Error: etcdserver: can only promote a learner member which is in sync with leader
+probe puts: 500 raft proposal dropped
+  | switched in 4947 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 126 ms, leadership moved after 425 ms; two voting members for 4821 ms)
+  ok    switch on the follow, started while it was still catching up and the lead was taking writes: it waited and went through
+  (e11 took 24 s)
+
+passed 2, failed 0, in 26 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 67
+containers of other projects running on this host when the run ended: 67
+
+######## e11, new code, try 5
+etcdduet scenarios, 2026-12-25T14:51:12Z
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 68
+== e11 the learner is behind: etcd refuses to make it a voter
+  member promote, the learner cut off and 3000 entries behind: Error: etcdserver: can only promote a learner member which is in sync with leader
+  ok    the refusal is the one the documentation gives
+  the same 0.3 s after the link came back: Error: etcdserver: can only promote a learner member which is in sync with leader
+  | switched in 4852 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 343 ms, leadership moved after 668 ms; two voting members for 4509 ms)
+  ok    switch on the follow, started while it was still catching up and the lead was taking writes: it waited and went through
+  (e11 took 22 s)
+
+passed 2, failed 0, in 23 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 68
+containers of other projects running on this host when the run ended: 68
+
+######## e11, old code, try 6
+etcdduet scenarios, 2026-12-25T14:52:34Z
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 68
+== e11 the learner is behind: etcd refuses to make it a voter
+  member promote, the learner cut off and 3000 entries behind: Error: etcdserver: can only promote a learner member which is in sync with leader
+  ok    the refusal is the one the documentation gives
+  the same 0.3 s after the link came back: Error: etcdserver: can only promote a learner member which is in sync with leader
+  | switched in 4994 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 145 ms, leadership moved after 460 ms; two voting members for 4848 ms)
+  ok    switch on the follow, started while it was still catching up and the lead was taking writes: it waited and went through
+  (e11 took 24 s)
+
+passed 2, failed 0, in 26 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 68
+containers of other projects running on this host when the run ended: 68
+
+######## e11, new code, try 6
+etcdduet scenarios, 2026-12-25T14:52:05Z
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 67
+== e11 the learner is behind: etcd refuses to make it a voter
+  member promote, the learner cut off and 3000 entries behind: Error: etcdserver: can only promote a learner member which is in sync with leader
+  ok    the refusal is the one the documentation gives
+  the same 0.3 s after the link came back: Error: etcdserver: can only promote a learner member which is in sync with leader
+  | switched in 8231 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 3628 ms, leadership moved after 3943 ms; two voting members for 4603 ms)
+  ok    switch on the follow, started while it was still catching up and the lead was taking writes: it waited and went through
+  (e11 took 26 s)
+
+passed 2, failed 0, in 28 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 68
+containers of other projects running on this host when the run ended: 68
+
+######## e11, old code, try 7
+etcdduet scenarios, 2026-12-25T14:53:32Z
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 66
+== e11 the learner is behind: etcd refuses to make it a voter
+  member promote, the learner cut off and 3000 entries behind: Error: etcdserver: can only promote a learner member which is in sync with leader
+  ok    the refusal is the one the documentation gives
+  the same 0.3 s after the link came back: Error: etcdserver: can only promote a learner member which is in sync with leader
+  | switched in 8045 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 3148 ms, leadership moved after 3462 ms; two voting members for 4897 ms)
+  ok    switch on the follow, started while it was still catching up and the lead was taking writes: it waited and went through
+  (e11 took 27 s)
+
+passed 2, failed 0, in 28 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 68
+containers of other projects running on this host when the run ended: 68
+
+######## e11, new code, try 7
+etcdduet scenarios, 2026-12-25T14:53:02Z
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 68
+== e11 the learner is behind: etcd refuses to make it a voter
+  member promote, the learner cut off and 3000 entries behind: Error: etcdserver: can only promote a learner member which is in sync with leader
+  ok    the refusal is the one the documentation gives
+  the same 0.3 s after the link came back: Error: etcdserver: can only promote a learner member which is in sync with leader
+  | switched in 7342 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 2530 ms, leadership moved after 2830 ms; two voting members for 4813 ms)
+  ok    switch on the follow, started while it was still catching up and the lead was taking writes: it waited and went through
+  (e11 took 27 s)
+
+passed 2, failed 0, in 28 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 67
+containers of other projects running on this host when the run ended: 67
+
+######## e11, old code, try 8
+etcdduet scenarios, 2026-12-25T14:54:31Z
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 64
+== e11 the learner is behind: etcd refuses to make it a voter
+  member promote, the learner cut off and 3000 entries behind: Error: etcdserver: can only promote a learner member which is in sync with leader
+  ok    the refusal is the one the documentation gives
+  the same 0.3 s after the link came back: Error: etcdserver: can only promote a learner member which is in sync with leader
+  | switched in 7938 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 3084 ms, leadership moved after 3392 ms; two voting members for 4854 ms)
+  ok    switch on the follow, started while it was still catching up and the lead was taking writes: it waited and went through
+  (e11 took 27 s)
+
+passed 2, failed 0, in 28 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 61
+containers of other projects running on this host when the run ended: 61
+
+######## e11, new code, try 8
+etcdduet scenarios, 2026-12-25T14:54:02Z
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 68
+== e11 the learner is behind: etcd refuses to make it a voter
+  member promote, the learner cut off and 3000 entries behind: Error: etcdserver: can only promote a learner member which is in sync with leader
+  ok    the refusal is the one the documentation gives
+  the same 0.3 s after the link came back: Error: etcdserver: can only promote a learner member which is in sync with leader
+  | switched in 8205 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 3379 ms, leadership moved after 3682 ms; two voting members for 4826 ms)
+  ok    switch on the follow, started while it was still catching up and the lead was taking writes: it waited and went through
+  (e11 took 26 s)
+
+passed 2, failed 0, in 28 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 64
+containers of other projects running on this host when the run ended: 64
+
+######## e11, old code, try 9
+etcdduet scenarios, 2026-12-25T14:55:31Z
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 68
+== e11 the learner is behind: etcd refuses to make it a voter
+  member promote, the learner cut off and 3000 entries behind: Error: etcdserver: can only promote a learner member which is in sync with leader
+  ok    the refusal is the one the documentation gives
+  the same 0.3 s after the link came back: Error: etcdserver: can only promote a learner member which is in sync with leader
+  | switched in 7923 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 2804 ms, leadership moved after 3116 ms; two voting members for 5119 ms)
+  ok    switch on the follow, started while it was still catching up and the lead was taking writes: it waited and went through
+  (e11 took 27 s)
+
+passed 2, failed 0, in 28 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 68
+containers of other projects running on this host when the run ended: 68
+
+######## e11, new code, try 9
+etcdduet scenarios, 2026-12-25T14:55:02Z
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 61
+== e11 the learner is behind: etcd refuses to make it a voter
+  member promote, the learner cut off and 3000 entries behind: Error: etcdserver: can only promote a learner member which is in sync with leader
+  ok    the refusal is the one the documentation gives
+  the same 0.3 s after the link came back: Error: etcdserver: can only promote a learner member which is in sync with leader
+  | switched in 8563 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 3721 ms, leadership moved after 4034 ms; two voting members for 4842 ms)
+  ok    switch on the follow, started while it was still catching up and the lead was taking writes: it waited and went through
+  (e11 took 26 s)
+
+passed 2, failed 0, in 28 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 68
+containers of other projects running on this host when the run ended: 68
+
+######## A script around test/lib.sh, not a scenario: link cut, 3000 writes, link back, 0.3 s later 300 more writes and `switch` on the follow. A new pair each time
+old code, round 1, try 1: rc=0 switched in 5515 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 743 ms, leadership moved after 1241 ms; two voting members for 4772 ms)
+old code, round 1, try 2: rc=0 switched in 6126 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 1402 ms, leadership moved after 1940 ms; two voting members for 4723 ms)
+new code, round 1, try 1: rc=0 switched in 15487 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 6092 ms, leadership moved after 6437 ms; two voting members for 9395 ms)
+new code, round 1, try 2: rc=0 switched in 6841 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 2142 ms, leadership moved after 2632 ms; two voting members for 4699 ms)
+old code, round 2, try 1: rc=0 switched in 5194 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 299 ms, leadership moved after 690 ms; two voting members for 4896 ms)
+old code, round 2, try 2: rc=0 switched in 6981 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 1841 ms, leadership moved after 2209 ms; two voting members for 5141 ms)
+new code, round 2, try 1: rc=0 switched in 6572 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 1733 ms, leadership moved after 2093 ms; two voting members for 4839 ms)
+new code, round 2, try 2: rc=0 switched in 6704 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 1750 ms, leadership moved after 2088 ms; two voting members for 4954 ms)
+old code, round 3, try 1: rc=0 switched in 6447 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 1634 ms, leadership moved after 2066 ms; two voting members for 4814 ms)
+old code, round 3, try 2: rc=0 switched in 6598 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 1586 ms, leadership moved after 2038 ms; two voting members for 5011 ms)
+new code, round 3, try 1: rc=0 switched in 7219 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 2436 ms, leadership moved after 2811 ms; two voting members for 4783 ms)
+new code, round 3, try 2: rc=0 switched in 5916 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 1002 ms, leadership moved after 1399 ms; two voting members for 4914 ms)
+old code, round 4, try 1: rc=0 switched in 746 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 247 ms, leadership moved after 592 ms; two voting members for 499 ms)
+old code, round 4, try 2: rc=0 switched in 4443 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 172 ms, leadership moved after 503 ms; two voting members for 4271 ms)
+new code, round 4, try 1: rc=0 switched in 4262 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 395 ms, leadership moved after 710 ms; two voting members for 3867 ms)
+new code, round 4, try 2: rc=0 switched in 4232 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 362 ms, leadership moved after 704 ms; two voting members for 3870 ms)
+old code, round 5, try 1: rc=0 switched in 7893 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 3169 ms, leadership moved after 3459 ms; two voting members for 4724 ms)
+old code, round 5, try 2: rc=0 switched in 4577 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 133 ms, leadership moved after 437 ms; two voting members for 4445 ms)
+new code, round 5, try 1: rc=0 switched in 8042 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 3458 ms, leadership moved after 3868 ms; two voting members for 4584 ms)
+new code, round 5, try 2: rc=0 switched in 8845 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 3921 ms, leadership moved after 4225 ms; two voting members for 4924 ms)
+old code, round 6, try 1: rc=0 switched in 4546 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 140 ms, leadership moved after 479 ms; two voting members for 4405 ms)
+old code, round 6, try 2: rc=0 switched in 8457 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 3730 ms, leadership moved after 4060 ms; two voting members for 4727 ms)
+old code, round 6, try 3: rc=0 switched in 7816 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 2908 ms, leadership moved after 3280 ms; two voting members for 4907 ms)
+new code, round 6, try 1: rc=0 switched in 7852 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 3028 ms, leadership moved after 3346 ms; two voting members for 4823 ms)
+new code, round 6, try 2: rc=0 switched in 7546 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 2556 ms, leadership moved after 2860 ms; two voting members for 4990 ms)
+new code, round 6, try 3: rc=0 switched in 4698 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 353 ms, leadership moved after 700 ms; two voting members for 4346 ms)
+old code, round 7, try 1: rc=0 switched in 8446 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 3395 ms, leadership moved after 3707 ms; two voting members for 5051 ms)
+old code, round 7, try 2: rc=0 switched in 8648 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 3545 ms, leadership moved after 3846 ms; two voting members for 5102 ms)
+old code, round 7, try 3: rc=0 switched in 8408 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 3387 ms, leadership moved after 3691 ms; two voting members for 5021 ms)
+new code, round 7, try 1: rc=0 switched in 8101 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 3318 ms, leadership moved after 3659 ms; two voting members for 4782 ms)
+new code, round 7, try 2: rc=0 switched in 4360 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 356 ms, leadership moved after 695 ms; two voting members for 4004 ms)
+new code, round 7, try 3: rc=0 switched in 8274 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 3587 ms, leadership moved after 3908 ms; two voting members for 4687 ms)
+old code, round 8, try 1: rc=0 switched in 5474 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 255 ms, leadership moved after 638 ms; two voting members for 5219 ms)
+old code, round 8, try 2: rc=0 switched in 5300 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 144 ms, leadership moved after 497 ms; two voting members for 5156 ms)
+old code, round 8, try 3: rc=0 switched in 8797 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 3768 ms, leadership moved after 4079 ms; two voting members for 5029 ms)
+new code, round 8, try 1: rc=0 switched in 8366 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 3690 ms, leadership moved after 4039 ms; two voting members for 4677 ms)
+new code, round 8, try 2: rc=0 switched in 4889 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 333 ms, leadership moved after 629 ms; two voting members for 4556 ms)
+new code, round 8, try 3: rc=0 switched in 7859 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 3083 ms, leadership moved after 3409 ms; two voting members for 4776 ms)
+old code, round 9, try 1: rc=0 switched in 8005 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 2967 ms, leadership moved after 3295 ms; two voting members for 5038 ms)
+old code, round 9, try 2: rc=0 switched in 8231 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 3208 ms, leadership moved after 3527 ms; two voting members for 5023 ms)
+old code, round 9, try 3: rc=0 switched in 4957 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 202 ms, leadership moved after 654 ms; two voting members for 4755 ms)
+new code, round 9, try 1: rc=0 switched in 4899 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 332 ms, leadership moved after 627 ms; two voting members for 4567 ms)
+new code, round 9, try 2: rc=0 switched in 4872 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 448 ms, leadership moved after 878 ms; two voting members for 4424 ms)
+new code, round 9, try 3: rc=0 switched in 8522 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 3657 ms, leadership moved after 4058 ms; two voting members for 4865 ms)
+
+######## By hand: an idle pair, only the peer port cut, `switch` on the follow with the default --timeout, old code
+before: A=lead index 15 rev 4; B=follow index 15 rev 4
+check on A: {"healthy": true, "metrics": {"certificate_expiration_timestamp_seconds": 2113566277, "lag_entries": 0, "local_lead": 1}, "nodes": {"local": true, "peer": true}, "reasons": [], "schema": 1, "tool": "etcdduet"}
+rc=0
+  | etcdduet: switch stopped: switch: member identity changed or an endpoint reports an alarm
+  |   See `etcdduet status`; running `etcdduet switch` here again carries on from where it stopped.
+switch exit 1 after 8643 ms
+after: A=voter B=follow
+write on a: Error: context deadline exceeded (5078 ms)
+write on b: Error: etcdserver: rpc not supported for learner (79 ms)
+control keys on A: __etcdduet__/gen {"gen": 1, "how": "init", "lead": "10.112.27.11", "since": "2026-12-25T13:44:38Z"} __etcdduet__/marker 2026-12-25T13:44:45Z bd901a177dc34437b0924d282a736e38 __etcdduet__/switch {"to": "10.112.27.12", "gen": 2, "since": "2026-12-25T13:44:55Z"} 
+state B: follow 1
+  | this node                          follow (learner), etcd 3.7.4, generation 1, revision 4, raft index 15, db 20.5 kB
+  | peer                               voter without the leadership, etcd 3.7.4, generation 1, revision 5, raft index 17, db 20.5 kB
+  | members                            TWO VOTING MEMBERS: a `switch` stopped half way. Either node failing now stops all writes. Run `etcdduet switch` on the node that is to lead   <--
+  | etcd reports                       etcdserver: no leader   <--
+  | certificates                       valid until 2036-12-22 (3649 days)
+  | DEGRADED
+
+######## The same, new code
+before: A=lead index 15 rev 4; B=follow index 15 rev 4
+check on A: {"healthy": true, "metrics": {"certificate_expiration_timestamp_seconds": 2113566343, "lag_entries": 0, "local_lead": 1}, "nodes": {"local": true, "peer": true}, "reasons": [], "schema": 1, "tool": "etcdduet"}
+rc=0
+  | etcdduet: nothing changed: a write on the lead did not arrive here within 30 s. This node is still catching up, or the peer port
+  |   between the two is cut. With its vote the pair would accept no write. See `etcdduet status`.
+switch exit 1 after 30646 ms
+after: A=lead B=follow
+write on a: OK (83 ms)
+write on b: Error: etcdserver: rpc not supported for learner (85 ms)
+control keys on A: __etcdduet__/gen {"gen": 1, "how": "init", "lead": "10.112.27.11", "since": "2026-12-25T13:45:45Z"} __etcdduet__/marker 2026-12-25T13:46:02Z 2cf97f4aca10484da7a731ae7807281b 
+state B: follow 1
+  | this node                          follow (learner), etcd 3.7.4, generation 1, revision 4, raft index 15, db 20.5 kB
+  | peer                               lead (voting member, leader), etcd 3.7.4, generation 1, revision 6, raft index 17, db 20.5 kB
+  | the follow is behind by            2 raft entries (lead at 17)
+  | this node has the lead's writes    not within 5 s   <--
+  | certificates                       valid until 2036-12-22 (3649 days)
+  | DEGRADED
+
+######## New code: the steps of a stopped switch made with etcdctl, then `switch` on the follow
+OK
+  | switched in 4094 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 281 ms, leadership moved after 560 ms; two voting members for 3812 ms)
+  | The old lead was removed from the cluster and its etcd stops by itself. Run `etcdduet rejoin --yes` on 10.112.27.11
+rc=0 A= state-A=exited B=lead; members 1; switch key 0; {"gen": 2, "how": "switch", "lead": "10.112.27.12", "since": "2026-12-25T13:50:24Z"}
+  ok    stopped after the intent key
+OK
+Member e91de74a669ad006 promoted in cluster a923f10e2c37523b
+  | switched in 3869 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 60 ms, leadership moved after 339 ms; two voting members for 3809 ms)
+  | The old lead was removed from the cluster and its etcd stops by itself. Run `etcdduet rejoin --yes` on 10.112.27.11
+rc=0 A= state-A=exited B=lead; members 1; switch key 0; {"gen": 2, "how": "switch", "lead": "10.112.27.12", "since": "2026-12-25T13:50:37Z"}
+  ok    stopped after the promotion
+OK
+Member c44294fd76fc2e1e promoted in cluster 6bea7ed48e9768bd
+Leadership transferred from 2ca40b96aef69502 to c44294fd76fc2e1e
+  | switched in 2730 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 84 ms, leadership moved after 192 ms; two voting members for 2646 ms)
+  | The old lead was removed from the cluster and its etcd stops by itself. Run `etcdduet rejoin --yes` on 10.112.27.11
+rc=0 A= state-A=exited B=lead; members 1; switch key 0; {"gen": 2, "how": "switch", "lead": "10.112.27.12", "since": "2026-12-25T13:50:52Z"}
+  ok    stopped after the transfer
+OK
+OK
+  | etcdduet: nothing changed: a write on the lead did not arrive here within 3 s. This node is still catching up, or the peer port
+  |   between the two is cut. With its vote the pair would accept no write. See `etcdduet status`.
+A=lead B=follow write on A: OK
+  | switched in 669 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 279 ms, leadership moved after 549 ms; two voting members for 390 ms)
+  | The old lead was removed from the cluster and its etcd stops by itself. Run `etcdduet rejoin --yes` on 10.112.27.11
+rc=0 A= state-A=exited B=lead; members 1; switch key 0; {"gen": 2, "how": "switch", "lead": "10.112.27.12", "since": "2026-12-25T13:51:19Z"}
+  ok    stopped after the intent key, refused while cut, then finished
+OK
+Member 7d737138d0c60009 promoted in cluster f2ae8aca0a805f0e
+  | etcdduet: switch needs both nodes: peer 10.112.27.11: Failed to get the status of endpoint https://10.112.27.11:2379 (context deadline exceeded)
+  |   If the lead is gone for good, run `etcdduet promote` on the follow.
+  | switched in 447 ms: this node (10.112.27.12) leads generation 2 now (in sync and promoted after 54 ms, leadership moved after 328 ms; two voting members for 393 ms)
+  | The old lead was removed from the cluster and its etcd stops by itself. Run `etcdduet rejoin --yes` on 10.112.27.11
+rc=0 A= state-A=exited B=lead; members 1; switch key 0; {"gen": 2, "how": "switch", "lead": "10.112.27.12", "since": "2026-12-25T13:51:44Z"}
+  ok    stopped after the promotion, link cut and back
+pass 5 fail 0
+
+######## The same script again, old and new code at the same time on two rigs, 40 new pairs each. "others" includes the two containers of the other rig
+old code, try 1: others=39 rc=0 switched in 5793 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 655 ms, leadership moved after 984 ms; two voting members for 5137 ms)
+old code, try 2: others=37 rc=0 switched in 5388 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 425 ms, leadership moved after 726 ms; two voting members for 4963 ms)
+old code, try 3: others=38 rc=0 switched in 4814 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 158 ms, leadership moved after 490 ms; two voting members for 4655 ms)
+old code, try 4: others=38 rc=0 switched in 7647 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 2571 ms, leadership moved after 2869 ms; two voting members for 5076 ms)
+old code, try 5: others=38 rc=0 switched in 4601 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 165 ms, leadership moved after 480 ms; two voting members for 4436 ms)
+old code, try 6: others=38 rc=0 switched in 4919 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 136 ms, leadership moved after 457 ms; two voting members for 4782 ms)
+old code, try 7: others=38 rc=0 switched in 5310 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 378 ms, leadership moved after 658 ms; two voting members for 4931 ms)
+old code, try 8: others=36 rc=0 switched in 8726 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 3763 ms, leadership moved after 4073 ms; two voting members for 4963 ms)
+old code, try 9: others=39 rc=0 switched in 5053 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 138 ms, leadership moved after 436 ms; two voting members for 4915 ms)
+old code, try 10: others=40 rc=0 switched in 4327 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 182 ms, leadership moved after 526 ms; two voting members for 4145 ms)
+old code, try 11: others=32 rc=0 switched in 4964 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 154 ms, leadership moved after 505 ms; two voting members for 4810 ms)
+old code, try 12: others=32 rc=0 switched in 5596 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 662 ms, leadership moved after 949 ms; two voting members for 4933 ms)
+old code, try 13: others=30 rc=0 switched in 6119 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 1210 ms, leadership moved after 1491 ms; two voting members for 4909 ms)
+old code, try 14: others=30 rc=0 switched in 5818 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 1166 ms, leadership moved after 1436 ms; two voting members for 4652 ms)
+old code, try 15: others=30 rc=0 switched in 6098 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 1174 ms, leadership moved after 1451 ms; two voting members for 4924 ms)
+old code, try 16: others=30 rc=0 switched in 6089 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 915 ms, leadership moved after 1200 ms; two voting members for 5175 ms)
+old code, try 17: others=22 rc=0 switched in 5320 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 442 ms, leadership moved after 745 ms; two voting members for 4878 ms)
+old code, try 18: others=22 rc=0 switched in 6080 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 1193 ms, leadership moved after 1477 ms; two voting members for 4887 ms)
+old code, try 19: others=22 rc=0 switched in 5497 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 371 ms, leadership moved after 645 ms; two voting members for 5126 ms)
+old code, try 20: others=22 rc=0 switched in 6007 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 1160 ms, leadership moved after 1435 ms; two voting members for 4847 ms)
+old code, try 21: others=22 rc=0 switched in 5766 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 914 ms, leadership moved after 1189 ms; two voting members for 4852 ms)
+old code, try 22: others=24 rc=0 switched in 4546 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 137 ms, leadership moved after 450 ms; two voting members for 4409 ms)
+old code, try 23: others=22 rc=0 switched in 4770 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 125 ms, leadership moved after 416 ms; two voting members for 4645 ms)
+old code, try 24: others=24 rc=0 switched in 4509 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 140 ms, leadership moved after 436 ms; two voting members for 4370 ms)
+old code, try 25: others=24 rc=0 switched in 5282 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 135 ms, leadership moved after 437 ms; two voting members for 5147 ms)
+old code, try 26: others=24 rc=0 switched in 4740 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 130 ms, leadership moved after 422 ms; two voting members for 4610 ms)
+old code, try 27: others=24 rc=0 switched in 5027 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 127 ms, leadership moved after 416 ms; two voting members for 4900 ms)
+old code, try 28: others=23 rc=0 switched in 5053 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 153 ms, leadership moved after 456 ms; two voting members for 4900 ms)
+old code, try 29: others=24 rc=0 switched in 5047 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 117 ms, leadership moved after 412 ms; two voting members for 4930 ms)
+old code, try 30: others=23 rc=0 switched in 4653 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 128 ms, leadership moved after 499 ms; two voting members for 4525 ms)
+old code, try 31: others=22 rc=0 switched in 4799 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 142 ms, leadership moved after 454 ms; two voting members for 4657 ms)
+old code, try 32: others=23 rc=0 switched in 8683 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 3600 ms, leadership moved after 3888 ms; two voting members for 5083 ms)
+old code, try 33: others=22 rc=0 switched in 5275 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 363 ms, leadership moved after 634 ms; two voting members for 4912 ms)
+old code, try 34: others=21 rc=0 switched in 5280 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 153 ms, leadership moved after 449 ms; two voting members for 5128 ms)
+old code, try 35: others=22 rc=0 switched in 6128 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 1157 ms, leadership moved after 1486 ms; two voting members for 4971 ms)
+old code, try 36: others=22 rc=0 switched in 5773 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 901 ms, leadership moved after 1193 ms; two voting members for 4872 ms)
+old code, try 37: others=21 rc=0 switched in 6031 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 1167 ms, leadership moved after 1452 ms; two voting members for 4864 ms)
+old code, try 38: others=21 rc=0 switched in 6938 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 1973 ms, leadership moved after 2274 ms; two voting members for 4965 ms)
+old code, try 39: others=24 rc=0 switched in 6071 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 1168 ms, leadership moved after 1451 ms; two voting members for 4903 ms)
+old code, try 40: others=24 rc=0 switched in 4917 ms: this node (10.112.48.12) leads generation 2 now (in sync and promoted after 143 ms, leadership moved after 576 ms; two voting members for 4774 ms)
+new code, try 1: others=39 rc=0 switched in 5706 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 825 ms, leadership moved after 1144 ms; two voting members for 4881 ms)
+new code, try 2: others=37 rc=0 switched in 5381 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 367 ms, leadership moved after 662 ms; two voting members for 5014 ms)
+new code, try 3: others=39 rc=0 switched in 4754 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 402 ms, leadership moved after 722 ms; two voting members for 4352 ms)
+new code, try 4: others=40 rc=0 switched in 7619 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 2658 ms, leadership moved after 2952 ms; two voting members for 4961 ms)
+new code, try 5: others=40 rc=0 switched in 4911 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 426 ms, leadership moved after 730 ms; two voting members for 4485 ms)
+new code, try 6: others=40 rc=0 switched in 4829 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 340 ms, leadership moved after 648 ms; two voting members for 4489 ms)
+new code, try 7: others=39 rc=0 switched in 4677 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 311 ms, leadership moved after 595 ms; two voting members for 4366 ms)
+new code, try 8: others=37 rc=0 switched in 8671 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 4018 ms, leadership moved after 4330 ms; two voting members for 4653 ms)
+new code, try 9: others=37 rc=0 switched in 8736 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 3804 ms, leadership moved after 4084 ms; two voting members for 4932 ms)
+new code, try 10: others=38 rc=0 switched in 4442 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 373 ms, leadership moved after 695 ms; two voting members for 4069 ms)
+new code, try 11: others=28 rc=0 switched in 5171 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 416 ms, leadership moved after 734 ms; two voting members for 4755 ms)
+new code, try 12: others=30 rc=0 switched in 6332 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 1365 ms, leadership moved after 1640 ms; two voting members for 4967 ms)
+new code, try 13: others=28 rc=0 switched in 6292 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 1635 ms, leadership moved after 1922 ms; two voting members for 4657 ms)
+new code, try 14: others=28 rc=0 switched in 6511 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 1569 ms, leadership moved after 1853 ms; two voting members for 4942 ms)
+new code, try 15: others=28 rc=0 switched in 6561 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 1614 ms, leadership moved after 1889 ms; two voting members for 4946 ms)
+new code, try 16: others=28 rc=0 switched in 6218 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 1328 ms, leadership moved after 1624 ms; two voting members for 4890 ms)
+new code, try 17: others=21 rc=0 switched in 5413 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 537 ms, leadership moved after 812 ms; two voting members for 4876 ms)
+new code, try 18: others=20 rc=0 switched in 7059 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 2140 ms, leadership moved after 2422 ms; two voting members for 4918 ms)
+new code, try 19: others=20 rc=0 switched in 6800 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 1900 ms, leadership moved after 2172 ms; two voting members for 4900 ms)
+new code, try 20: others=22 rc=0 switched in 7306 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 2376 ms, leadership moved after 2656 ms; two voting members for 4930 ms)
+new code, try 21: others=21 rc=0 switched in 7026 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 2094 ms, leadership moved after 2369 ms; two voting members for 4933 ms)
+new code, try 22: others=23 rc=0 switched in 5501 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 601 ms, leadership moved after 874 ms; two voting members for 4900 ms)
+new code, try 23: others=22 rc=0 switched in 5953 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 1061 ms, leadership moved after 1334 ms; two voting members for 4892 ms)
+new code, try 24: others=23 rc=0 switched in 6045 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 1358 ms, leadership moved after 1647 ms; two voting members for 4687 ms)
+new code, try 25: others=23 rc=0 switched in 6438 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 1580 ms, leadership moved after 1860 ms; two voting members for 4858 ms)
+new code, try 26: others=23 rc=0 switched in 6169 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 1621 ms, leadership moved after 1916 ms; two voting members for 4549 ms)
+new code, try 27: others=22 rc=0 switched in 6317 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 1389 ms, leadership moved after 1680 ms; two voting members for 4928 ms)
+new code, try 28: others=21 rc=0 switched in 5996 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 1096 ms, leadership moved after 1375 ms; two voting members for 4901 ms)
+new code, try 29: others=20 rc=0 switched in 5713 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 1074 ms, leadership moved after 1366 ms; two voting members for 4639 ms)
+new code, try 30: others=23 rc=0 switched in 5296 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 554 ms, leadership moved after 829 ms; two voting members for 4742 ms)
+new code, try 31: others=22 rc=0 switched in 5805 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 819 ms, leadership moved after 1125 ms; two voting members for 4987 ms)
+new code, try 32: others=23 rc=0 switched in 6229 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 1420 ms, leadership moved after 1722 ms; two voting members for 4809 ms)
+new code, try 33: others=24 rc=0 switched in 4713 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 292 ms, leadership moved after 576 ms; two voting members for 4421 ms)
+new code, try 34: others=23 rc=0 switched in 5220 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 299 ms, leadership moved after 619 ms; two voting members for 4921 ms)
+new code, try 35: others=24 rc=0 switched in 5679 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 825 ms, leadership moved after 1105 ms; two voting members for 4854 ms)
+new code, try 36: others=24 rc=0 switched in 5442 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 559 ms, leadership moved after 846 ms; two voting members for 4883 ms)
+new code, try 37: others=23 rc=0 switched in 5470 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 812 ms, leadership moved after 1104 ms; two voting members for 4657 ms)
+new code, try 38: others=22 rc=0 switched in 6498 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 1555 ms, leadership moved after 1829 ms; two voting members for 4942 ms)
+new code, try 39: others=22 rc=0 switched in 6333 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 1318 ms, leadership moved after 1591 ms; two voting members for 5015 ms)
+new code, try 40: others=22 rc=0 switched in 5479 ms: this node (10.112.47.12) leads generation 2 now (in sync and promoted after 827 ms, leadership moved after 1122 ms; two voting members for 4652 ms)

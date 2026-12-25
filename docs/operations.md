@@ -141,10 +141,19 @@ Quadlet uses its own pre-start check. For a managed pair use the
 ## An interrupted manual switch
 
 Use `switch` on the intended lead with both nodes available. It verifies the
-two members before writing intent and checks both voters after transferring
-leadership. If confirmation fails, stop changing the pair. Preserve both
-data directories, inspect both endpoints and confirm which node should lead.
-Only an operator should resume a half-finished switch. A lone survivor of
+two members and waits until a write on the lead has arrived here. Then it
+records its intent, and it checks both voters after transferring leadership.
+
+"nothing changed: a write on the lead did not arrive here" means that the
+follow is still catching up or that the peer port (2380) between the nodes is
+cut. The lead goes on taking writes. Look at `status`, repair the connection
+and run `switch` again. Do not promote the learner by hand with `etcdctl`:
+with a cut peer port two voting members accept no write
+([e22](scenarios.md#e22)).
+
+If the confirmation after the transfer fails, stop changing the pair. Preserve
+both data directories, inspect both endpoints and confirm which node should
+lead. Only an operator should resume a half-finished switch. A lone survivor of
 two voters cannot make quorum. See [the transfer checks](design.md#identity-checks-during-an-operator-switch).
 
 ## Verification during replication lag
