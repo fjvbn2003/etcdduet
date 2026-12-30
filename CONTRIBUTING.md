@@ -2,8 +2,34 @@
 
 [한국어](CONTRIBUTING.ko.md) · [Branches and releases](BRANCHING.md) · [Security](SECURITY.md)
 
-A useful first contribution can be a failing test, clearer example,
-translation or a brief account of a restore drill. Add a recovery refusal test for a stale learner or a broken snapshot.
+You have a confirmation code. You preview the operation again. Both
+previews show `position` 42 on `node-b`. Can you use the first code?
+
+## A second preview and the five-minute boundary
+
+Run the [approval tests](test/test_promotion.py) from the repository root
+with Python 3.9+ on Linux or macOS. A temporary home and a simulated clock
+let you run them without etcd or a five-minute wait.
+
+```sh
+python3 -B test/test_promotion.py -v -k second_preview -k expires_after
+```
+
+Calling `plan()` twice issues two different codes. The first one fails and
+the second passes. The other test issues a fresh code at second 10,000 for
+each row below.
+
+| Check time | Decision |
+| ---: | --- |
+| 9,999 | Reject after a clock rollback |
+| 10,299 | Accept at 299 seconds |
+| 10,300 | Expired at exactly five minutes |
+| 10,301 | Expired |
+
+The test exercises approval only. It never promotes a member. Compare
+the [recorded run](test/results/approval-expiry.md) with the
+[manual recovery steps](docs/recovery.md). Recording an incident ID
+cannot prevent the former leader from accepting writes.
 
 ## Start with a small reproduction
 
@@ -11,8 +37,8 @@ translation or a brief account of a restore drill. Add a recovery refusal test f
    Include the command, versions, expected behavior and the smallest
    synthetic fixture that demonstrates the problem.
 2. Fork the project and create a short-lived branch from current `main`.
-3. Run the offline checks below, add a failing regression and run them again
-   after the fix. Exercise the changed behavior on a disposable host.
+3. Run the offline checks below. For a bug, reproduce it in a test first,
+   then run the checks again after the fix. Exercise the changed behavior on a disposable host.
 4. Open a focused pull request against `main`. Describe the risk to existing
    data, test output, compatibility and how an operator can roll back.
    Drafts are welcome for early feedback.
