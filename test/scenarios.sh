@@ -861,18 +861,57 @@ json.dump(c, open(sys.argv[1], "w"))' "$WORK/conf-b/mount/etcd.json" || { bad "p
   Eb up >/dev/null || { bad "start the follow"; return 1; }
   wait_healthy; same_index 10
 }
+# Query port 2379 from the opposite container, using its normal client
+# certificate. A successful local probe alone says nothing about this route.
+client_reaches_member() {
+  local reply
+  reply=$("$CT" exec -e "ETCDCTL_ENDPOINTS=https://$2:2379" "$RIG-$1" \
+    etcdctl --dial-timeout=1s --command-timeout=2s endpoint status -w json 2>/dev/null) || return 1
+  python3 -c '
+import json, sys
+try:
+    reply, = json.load(sys.stdin)
+    member = reply["Status"]["header"]["member_id"]
+except (ValueError, KeyError, TypeError):
+    sys.exit(1)
+sys.exit(not sys.argv[1].isdigit() or int(sys.argv[1]) == 0 or str(member) != sys.argv[1])' "$3" <<< "$reply"
+}
+
+# After replacing the interface, client routes can lag behind the IPs
+# reported by inspect. Wait for both reads without writing a test key,
+# catching up the learner or retrying any assertion about the cut.
+wait_client_routes() {
+  local a b started=$SECONDS
+  a=$(sf a header.member_id); b=$(sf b header.member_id)
+  if [ -z "$a" ] || [ -z "$b" ] || [ "$a" = "$b" ]; then
+    bad "cannot identify both members after reconnecting B"
+    return 1
+  fi
+  while [ "$((SECONDS - started))" -lt 60 ]; do
+    if client_reaches_member b "$IP_A" "$a" && client_reaches_member a "$IP_B" "$b"; then
+      echo "  both client ports answer across the link after $((SECONDS - started)) s"
+      return 0
+    fi
+    sleep 0.5
+  done
+  bad "client ports did not reach both expected members after reconnecting B"
+  return 1
+}
+
 # cut_peer_port: only B's peer port is cut. New peer connections are refused from here on. The open ones outlive a
 # network that was away for 30 s, so another container takes B's address for a moment: its kernel answers A's next
 # segment with a reset. It needs B's MAC address too. Docker derives that from the IP address, Podman does not, and
 # A still has the old one cached.
 cut_peer_port() {
   local mac
-  peer_cert root
+  peer_cert root || { bad "replace the peer certificate"; return 1; }
   mac=$($CT container inspect -f "{{(index .NetworkSettings.Networks \"$RIG-link\").MacAddress}}" "$RIG-b")
-  $CT network disconnect "$RIG-link" "$RIG-b"
+  [ -n "$mac" ] && $CT network disconnect "$RIG-link" "$RIG-b" || { bad "disconnect the follow"; return 1; }
   $CT run -d --name "$RIG-m" --network "$RIG-link" --ip "$IP_B" --mac-address "$mac" "$IMG" etcd >/dev/null || { bad "start the stand-in"; return 1; }
-  sleep 5; $CT rm -f "$RIG-m" >/dev/null; linkheal || return 1
-  sleep 2
+  sleep 5
+  $CT rm -f "$RIG-m" >/dev/null || { bad "remove the stand-in"; return 1; }
+  linkheal || return 1
+  wait_client_routes
 }
 
 e22() { echo "== e22 only the peer port is cut: both nodes still answer their clients"
