@@ -1,6 +1,6 @@
 # etcdduet
 
-[English](README.md) · [빠른 시작](#빠른-시작) · [모니터링과 복구](docs/operations.ko.md) · [Wiki](https://github.com/fjvbn2003/etcdduet/wiki) · [기여 안내](CONTRIBUTING.ko.md) · [보안 제보](SECURITY.md) · [![CI](https://github.com/fjvbn2003/etcdduet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/fjvbn2003/etcdduet/actions/workflows/ci.yml)
+[English](README.md) · [그림으로 보기](#투표자를-멈춘-뒤-남은-쓰기) · [빠른 시작](#빠른-시작) · [모니터링과 복구](docs/operations.ko.md) · [Wiki](https://github.com/fjvbn2003/etcdduet/wiki) · [기여 안내](CONTRIBUTING.ko.md) · [보안 제보](SECURITY.md) · [![CI](https://github.com/fjvbn2003/etcdduet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/fjvbn2003/etcdduet/actions/workflows/ci.yml)
 
 **두 번째 서버에 복구용 etcd 복제본을 유지합니다.** 투표 멤버 한 대가
 쓰기를 받고, 학습자 한 대는 비동기로 따라가며 이전 값의 조회와 스냅샷 생성을
@@ -10,7 +10,7 @@
 
 [성공 응답을 받은 487건 중 B에 228건이 없었던 실험](https://fjvbn2003.github.io/duet-lab/cases/ko/etcdduet.html). 복제 연결을 끊고 A를 멈췄습니다. 양쪽 데이터 디렉터리를 보존하세요. A의 격리와 필요한 리비전, 클라이언트 상태를 확인할 때까지 쓰기를 열지 마세요. [설치 없이 재생](https://fjvbn2003.github.io/duet-lab/?engine=etcd&lang=ko).
 
-## B는 언제 A보다 뒤처졌나요?
+## 복제가 끊긴 학습자에서 읽은 값
 
 `main`에서 **Code → Download ZIP**을 선택하고 압축을 푼 `etcdduet-main` 폴더에서 실행하세요. Git으로 받았다면 저장소 최상위 폴더를 사용하세요.
 
@@ -29,7 +29,15 @@ etcdduet  기록 재생
 재연결  A=v2  B=v2  검사 통과
 ```
 
-learner에서 이전 값이 읽힐 수 있습니다. 운영자가 장애가 난 투표 노드를 격리하고 클라이언트가 요구하는 리비전을 확인할 때까지 쓰기 전환을 보류하세요. 마지막 줄에서 일치를 확인한 범위는 표본 한 건입니다.
+B의 이 키는 연결이 돌아온 뒤에야 `v2`가 됐습니다. 장애로 A가 멈췄다면 A가 더는 쓰기를 받을 수 없는지, B에 앱이 요구하는 리비전이 있는지 확인할 때까지 쓰기를 보류하세요.
+
+### 투표자를 멈춘 뒤 남은 쓰기
+
+[![성공한 쓰기 487건 중 학습자 B에서 확인한 259건을 제외한 228건이 누락됐습니다.](docs/recovery.ko.svg)](https://fjvbn2003.github.io/duet-lab/flow.html?tool=etcdduet&lang=ko&step=1)
+
+위 재생에서는 A가 돌아옵니다. 아래 실험에서는 복제를 끊고 2초 뒤 A를 멈췄습니다. 실험 전체에서 성공한 487건 중 학습자 B에서 확인한 쓰기는 259건입니다. B에는 투표권이 없고, 남은 228건은 찾지 못한 상태입니다.
+
+[직접 조작하기](https://fjvbn2003.github.io/duet-lab/flow.html?tool=etcdduet&lang=ko&step=1) · [짧은 GIF 보기](https://fjvbn2003.github.io/duet-lab/animations/etcdduet.ko.gif) · [복구 전 확인 순서](https://github.com/fjvbn2003/duet-lab/wiki/Recovery-decisions-KO)
 
 ## 배포 전 확인 사항
 

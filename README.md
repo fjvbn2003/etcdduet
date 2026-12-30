@@ -1,6 +1,6 @@
 # etcdduet
 
-[한국어](README.ko.md) · [Quick start](#quick-start) · [Monitoring and recovery](docs/operations.md) · [Wiki](https://github.com/fjvbn2003/etcdduet/wiki) · [Contribute](CONTRIBUTING.md) · [Security](SECURITY.md) · [![CI](https://github.com/fjvbn2003/etcdduet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/fjvbn2003/etcdduet/actions/workflows/ci.yml)
+[한국어](README.ko.md) · [Illustrated drill](#writes-left-on-the-learner) · [Quick start](#quick-start) · [Monitoring and recovery](docs/operations.md) · [Wiki](https://github.com/fjvbn2003/etcdduet/wiki) · [Contribute](CONTRIBUTING.md) · [Security](SECURITY.md) · [![CI](https://github.com/fjvbn2003/etcdduet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/fjvbn2003/etcdduet/actions/workflows/ci.yml)
 
 **Keep a recoverable etcd copy on a second server.** One voter accepts
 writes. A learner follows asynchronously and can serve stale reads and
@@ -10,7 +10,7 @@ and requires a human decision after losing the voter.
 
 [B was missing 228 of 487 acknowledged writes](https://fjvbn2003.github.io/duet-lab/cases/etcdduet.html). We interrupted replication and stopped A. Preserve both data directories. Keep writes closed until A is isolated and you can account for the required revision and client state. [Replay the outage](https://fjvbn2003.github.io/duet-lab/?engine=etcd).
 
-## When did B fall behind A?
+## Read a key from a disconnected learner
 
 On `main`, choose **Code → Download ZIP**. Open the extracted `etcdduet-main` directory or the root of your clone.
 
@@ -29,7 +29,15 @@ partitioned  A=v2  B=v1  peer_unavailable
 reconnected  A=v2  B=v2  check passed
 ```
 
-A read from the learner can be stale. Keep writes closed until an operator has isolated the lost voter and checked the revision required by clients. The last line confirms that one sample matched.
+This key on B reached `v2` only after reconnection. If A goes down, hold writes until you have isolated A and checked the revision the clients need on B.
+
+### Writes left on the learner
+
+[![The client logged 487 successful writes. The learner matched 259. Another 228 remain missing.](docs/recovery.svg)](https://fjvbn2003.github.io/duet-lab/flow.html?tool=etcdduet&lang=en&step=1)
+
+A returns in the replay above. In this separate trial we stopped A two seconds after cutting replication. Of 487 successful writes over the whole trial, only 259 were present on B. This learner has no vote. The other 228 writes are still unaccounted for.
+
+[Interactive walkthrough](https://fjvbn2003.github.io/duet-lab/flow.html?tool=etcdduet&lang=en&step=1) · [Watch the GIF](https://fjvbn2003.github.io/duet-lab/animations/etcdduet.gif) · [Recovery checklist](https://github.com/fjvbn2003/duet-lab/wiki/Recovery-decisions)
 
 ## Before you deploy
 
