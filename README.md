@@ -326,6 +326,15 @@ before routing writes.
 
 ## Tested with
 
+**Where was the last write?** During the [network cut](test/results/ubuntu/two-guest.json)
+the voter returned `v2`. A local read on the learner still returned `v1`.
+We left the voter in place, restored the link and read `v2` on both sides.
+Keep an independent record of accepted requests in case the voter never returns.
+
+The [Ubuntu restart log](test/results/ubuntu/rolling-reboot.json) follows
+the key across B’s reboot and then A’s. A new write was checked only after
+the previous value was visible on both members.
+
 | | |
 |---|---|
 | etcdduet | 0.1.0 |

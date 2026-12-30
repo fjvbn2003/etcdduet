@@ -1,0 +1,105 @@
+{
+  "engine": "etcd",
+  "tool": "etcdduet",
+  "started": "2026-12-30T11:54:15+00:00",
+  "guests": 2,
+  "os": "Ubuntu 24.04",
+  "runtime": "rootless Podman 4.9.3",
+  "effective_policy": "operator-managed",
+  "quadlet": true,
+  "observations": [
+    {
+      "event": "migration",
+      "read_before_write": [
+        "v1",
+        "v1"
+      ],
+      "read_after_write": [
+        "v2",
+        "v2"
+      ],
+      "check": {
+        "healthy": true,
+        "metrics": {
+          "certificate_expiration_timestamp_seconds": 2113991960,
+          "lag_entries": 0,
+          "local_lead": 1
+        },
+        "nodes": {
+          "local": true,
+          "peer": true
+        },
+        "reasons": [],
+        "schema": 1,
+        "tool": "etcdduet"
+      },
+      "verified": true
+    },
+    {
+      "event": "reboot_b",
+      "read_before_write": [
+        "v2",
+        "v2"
+      ],
+      "read_after_write": [
+        "v3",
+        "v3"
+      ],
+      "check": {
+        "healthy": true,
+        "metrics": {
+          "certificate_expiration_timestamp_seconds": 2113991960,
+          "lag_entries": 0,
+          "local_lead": 1
+        },
+        "nodes": {
+          "local": true,
+          "peer": true
+        },
+        "reasons": [],
+        "schema": 1,
+        "tool": "etcdduet"
+      },
+      "verified": true,
+      "boot_id_changed": true,
+      "ssh_boot_id_observed_ms": 238107
+    },
+    {
+      "event": "reboot_a",
+      "read_before_write": [
+        "v3",
+        "v3"
+      ],
+      "read_after_write": [
+        "v4",
+        "v4"
+      ],
+      "check": {
+        "healthy": true,
+        "metrics": {
+          "certificate_expiration_timestamp_seconds": 2113991960,
+          "lag_entries": 0,
+          "local_lead": 1
+        },
+        "nodes": {
+          "local": true,
+          "peer": true
+        },
+        "reasons": [],
+        "schema": 1,
+        "tool": "etcdduet"
+      },
+      "verified": true,
+      "boot_id_changed": true,
+      "ssh_boot_id_observed_ms": 59892
+    }
+  ],
+  "source_sha256": "6f36d7d139fb5945f33add83452292b151a7ad547295dc02cbe5bcdd696caf87",
+  "server_version": "3.7.4",
+  "pinned": "gcr.io/etcd-development/etcd@sha256:47d217be8ec4ca943954b5f4bf8029ee9bc0ffb05fbe2a44d579a1f640e03ed4",
+  "source": "2ef2b6d5df84602aa7de3b73227c1bd25f9f89b8",
+  "finished": "2026-12-30T12:08:27+00:00",
+  "post_reboot_promtool": true,
+  "architecture": "amd64",
+  "transport": "WireGuard"
+}

@@ -1,0 +1,88 @@
+{
+  "engine": "etcd",
+  "tool": "etcdduet",
+  "guests": 2,
+  "server_version": "3.7.4",
+  "pinned": "gcr.io/etcd-development/etcd@sha256:47d217be8ec4ca943954b5f4bf8029ee9bc0ffb05fbe2a44d579a1f640e03ed4",
+  "source": "2ef2b6d5df84602aa7de3b73227c1bd25f9f89b8",
+  "observed_at": "2026-12-30T11:28:24+00:00",
+  "steps": [
+    {
+      "phase": "connected",
+      "elapsed_ms": 5012,
+      "a": "v1",
+      "b": "v1",
+      "check": {
+        "healthy": true,
+        "metrics": {
+          "certificate_expiration_timestamp_seconds": 2113990039,
+          "lag_entries": 0,
+          "local_lead": 1
+        },
+        "nodes": {
+          "local": true,
+          "peer": true
+        },
+        "reasons": [],
+        "schema": 1,
+        "tool": "etcdduet"
+      }
+    },
+    {
+      "phase": "partitioned",
+      "elapsed_ms": 12420,
+      "a": "v2",
+      "b": "v1",
+      "check": {
+        "healthy": false,
+        "metrics": {
+          "certificate_expiration_timestamp_seconds": 2113990039
+        },
+        "nodes": {
+          "local": true,
+          "peer": false
+        },
+        "reasons": [
+          "peer_unavailable"
+        ],
+        "schema": 1,
+        "tool": "etcdduet"
+      }
+    },
+    {
+      "phase": "reconnected",
+      "elapsed_ms": 22426,
+      "a": "v2",
+      "b": "v2",
+      "check": {
+        "healthy": true,
+        "metrics": {
+          "certificate_expiration_timestamp_seconds": 2113990039,
+          "lag_entries": 1,
+          "local_lead": 1
+        },
+        "nodes": {
+          "local": true,
+          "peer": true
+        },
+        "reasons": [],
+        "schema": 1,
+        "tool": "etcdduet"
+      }
+    }
+  ],
+  "verified": true,
+  "duration_ms": 25086,
+  "metrics": [
+    "direct",
+    "collector"
+  ],
+  "down_twice": true,
+  "transport": "WireGuard",
+  "source_sha256": {
+    "bin/etcdduet": "6f36d7d139fb5945f33add83452292b151a7ad547295dc02cbe5bcdd696caf87"
+  },
+  "os": "Ubuntu 24.04.5 LTS",
+  "architecture": "amd64",
+  "runtime": "rootless Podman 4.9.3"
+}
