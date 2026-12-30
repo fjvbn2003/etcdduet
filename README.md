@@ -50,7 +50,7 @@ It is one Python file (standard library only) that
   to become readable on the follow (`status`),
 - compares the two nodes key by key at one revision, although a learner
   refuses etcd's own hash check (`verify`),
-- exchanges the roles without losing a write (`switch`),
+- checks both member identities and the current leader before a planned role change (`switch`),
 - makes the follow a lead when the lead is gone, after saying what that can
   cost (`promote`),
 - refuses to start an old lead next to a promoted one (`guard`), turns it
@@ -62,22 +62,17 @@ It is one Python file (standard library only) that
 
 [In the order you would do it](examples/README.md) · [Design notes](docs/design.md) · [Measured scenarios](docs/scenarios.md)
 
-> **Read this first.**
+> **A learner cannot elect itself.** If the voter stops responding,
+> a broken network and a stopped host can look identical. Fence the old
+> voter and follow the [manual recovery procedure](docs/recovery.md).
 >
-> - **Only one server votes.** The learner cannot elect a new leader.
->   If the voter is lost, etcd accepts no writes until an operator
->   completes [manual recovery](docs/recovery.md). Nothing fails over by itself, because a node that
->   cannot reach its peer cannot tell a dead server from a cut cable.
-> - **It does not give Patroni automatic failover.** Patroni needs its etcd
->   to survive the loss of one server; here the etcd is gone exactly when the
->   lead's server is gone. The same holds for anything else that uses etcd to
->   elect a leader without a person.
-> - **`promote` can lose writes.** A learner gets a write after the client
->   got its answer. In the test rig, killing the lead under load lost
->   no acknowledged write in ten kills (2,193 to 2,814 acknowledged writes
->   each) when the link was healthy, and every write acknowledged after the
->   link had broken
->   ([e04](docs/scenarios.md#e04)).
+> - **Leader elections can stall.** A service that relies on this pair,
+>   including Patroni, cannot use it to elect a leader while the voter is down.
+> - **Check acknowledged writes.** The client can receive a reply before the
+>   learner receives the change. In [e04](docs/scenarios.md#e04), ten stops
+>   with the link up left no missing writes out of 2,193 to 2,814 successful
+>   requests per run. When the link failed first, the learner lacked every
+>   write acknowledged during the partition.
 > - **`promote` makes a new cluster.** New cluster ID, tokens gone (a client
 >   that keeps using an old one can hang instead of being refused), every
 >   watch must be reopened, the revision jumps forward by 1,000,000. Leases
@@ -88,8 +83,8 @@ It is one Python file (standard library only) that
 >   [Recreate older containers](docs/operations.md#upgrade-direct-containers)
 >   and independently fence the old host. [See the tests](test/results/startup.md).
 >
-> If any of this is not acceptable, you need a third machine.
-> [`expand`](docs/three-members.md) takes a running pair there.
+> Keep writes paused if you cannot fence the old voter or account for the gap.
+> [`expand`](docs/three-members.md) is a separate migration to three servers.
 
 Status: experimental (0.1.0). Measured with etcd 3.7.4 on one host: Docker
 29.7.2 on macOS (arm64, Docker Desktop), with the two nodes as containers on
@@ -113,10 +108,9 @@ Released under the [MIT No Attribution](LICENSE) license.
   had a lease has none and never expires, and a key deleted on the source
   while the mirror process was down stays ([e14](docs/scenarios.md#e14)).
   Locks and leader keys do not survive that.
-- **Three members** is the right answer whenever a third machine exists.
-  Start with three then. A pair that is already running gets there with
-  [`expand`](docs/three-members.md) and keeps its data and revisions. After
-  that etcd elects its leader by itself and this tool only watches.
+- **Three voting members** can elect a leader after losing one member.
+  [`expand`](docs/three-members.md) migrates a running pair while keeping
+  data and revisions. A two-node pair still has just one voter.
 
 [Count missing acknowledgements](test/results/quorum.md) for a lost
 voter, a partition and a planned handoff. Check the [startup guard](test/results/startup.md)
