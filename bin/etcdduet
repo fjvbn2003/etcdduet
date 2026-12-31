@@ -2243,6 +2243,24 @@ def switch_pair(node, me, peer):
         raise EtcdError("switch", "membership differs from the two endpoints. Inspect both nodes before retrying")
 
 
+def await_vote(node, seconds):
+    """Wait until this node's own etcd counts it as a voter.
+
+    `member promote` returns when the lead has applied the change. Until it is applied here too, etcd on this node
+    drops the lead's request to take over ("unpromotable and can not campaign") and nobody repeats it.
+    """
+    def applied():
+        try:
+            return not facts(node, "local")["learner"]
+        except EtcdError:
+            return False
+
+    ok, _ = wait_for(applied, seconds, 0.05)
+    if not ok:
+        raise EtcdError("switch", "this node was given its vote but did not apply that within %g s; the lead was not "
+                                  "asked to hand over" % seconds)
+
+
 def confirm_transfer(node, me, peer, seconds, transfer_error):
     """Resolve a lost reply by observation only. Do not repeat the transfer."""
     def agreed():
@@ -2363,6 +2381,7 @@ def cmd_switch(args):
         node.ctl(leader_w, "put", "--", KEY_SWITCH, json.dumps({"to": node.member(), "gen": gen, "since": now_utc()}))
         if me["learner"]:
             patiently("peer", "member", "promote", "%x" % me["member_id"])
+            await_vote(node, args.timeout)
         t2 = time.monotonic()
         transfer_error = None
         if not me["is_leader"]:

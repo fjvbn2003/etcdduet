@@ -20,7 +20,12 @@ While the version is 0.x, any release may change commands, options or output.
   [Change the etcd image](docs/operations.md#change-the-etcd-image).
 - New scenarios e26 and e27: a promotion stopped at three points, and a new image
   on both nodes.
-
+- `switch` on a pair without writes could stop with "the two voters did not
+  confirm local leadership" and leave two voting members. It asked for the lead
+  before etcd on this node had applied its new vote, and etcd drops such a
+  request. A slow disk on the follow made this likely. `switch` now waits for the
+  vote on this node first. If an earlier version stopped there, running `switch`
+  again finishes it.
 - Add `expand`: a running pair becomes three voting members when a third
   machine exists, without a new cluster. It checks before every step, adds
   the third machine as a learner (`up --role third`), lets both learners vote
