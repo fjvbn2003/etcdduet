@@ -115,7 +115,25 @@ While the generation record still names the old lead, `check` reports
   containers](operations.md#upgrade-direct-containers) says when it may be
   removed.
 
-Then run `etcdduet rejoin --yes` on the old lead.
+Keep clients away from the old lead. If `up` cannot confirm the cluster or
+the generation, leave the local note in place. A second operator may have
+finished a switch while you were disconnected. Compare the two `status`
+reports with the incident log. Confirm the lead, cluster ID and generation
+with that operator. Only then run `up` again on the confirmed lead.
+
+Suppose B is about to record generation 2 and another operation records
+generation 3 first. B must leave generation 3 in place. Both `promote` and
+a subsequent `up` check the revision of the record before writing. Losing
+the reply does not cause an unconditional retry. When a later read finds
+a newer record, `up` clears only the local progress note. That alone cannot
+tell you whether it is safe to route writes.
+
+If the restored copy cannot confirm the previous generation and lead,
+stop here, including after `--from-db`. Keep both copies and the logs.
+Check the identity of the copy you restored against the recovery approval.
+
+Once the new lead and its generation agree, run `etcdduet rejoin --yes`
+on the old lead.
 
 To give the promotion up, start the old lead again while the new one is
 stopped, and run `etcdduet rejoin --yes` on the node that was to lead. Its

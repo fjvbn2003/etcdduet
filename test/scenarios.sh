@@ -1280,16 +1280,21 @@ e26() { echo "== e26 a promote that stops half way"
   # A is taken into service again.
   expect a 0 "node up as lead" up --when-peer-unreachable start --peer-fenced "test-$RIG"
   expect b 1 "the peer is a lead too" up
-  # Off the link its client port does not answer B any more. This host still reaches its peer port.
+  # B loses the client link. Probe the published peer port from this host:
+  # the same Podman version can forward it here or reset it on another host.
   $CT network disconnect "$RIG-link" "$RIG-a"
-  if [ "$CT" = docker ]; then
+  local reply
+  reply=$($P peerport a node)
+  if [[ $reply =~ ^200[[:space:]]cluster[[:space:]][1-9a-fA-F][0-9a-fA-F]{0,15}$ ]]; then
     expect b 1 "the old lead's peer port still answers" up
     expect b 1 "the old lead's peer port still answers" up --when-peer-unreachable start --peer-fenced "test-$RIG"
-  else
-    # Rootless Podman 4.9.3 on the CI runner: after this step the published peer port of A resets every
-    # connection, while its client port still answers. A reset is not an outage, so B must stay down too.
+  elif [[ $reply = ConnectionResetError:* || $reply = SSLEOFError:* || $reply = RemoteDisconnected:* ]]; then
+    # A reset is not proof that A stopped.
     expect b 1 "the peer cannot confirm the generation" up
     expect b 1 "cannot validate the peer port" up --when-peer-unreachable start --peer-fenced "test-$RIG"
+  else
+    bad "unexpected response from A's peer port after disconnect: $reply"
+    return
   fi
   [ "$(state b)" = running ] && bad "both nodes accept writes" || ok "B is still stopped"
   $CT kill -s KILL "$RIG-a" >/dev/null

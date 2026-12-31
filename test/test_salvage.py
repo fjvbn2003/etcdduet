@@ -20,12 +20,6 @@ def b64(text):
     return base64.b64encode(text.encode()).decode()
 
 
-def written_record(ctl):
-    """The generation record a mocked node was told to store."""
-    puts = [c[0] for c in ctl.call_args_list if c[0][1:2] == ("put",) and KEY_GEN in c[0]]
-    return json.loads(puts[-1][-1])
-
-
 class Salvage(unittest.TestCase):
     """The old directory gen-1 stopped at revision 6. Its cluster was given up at revision 4."""
 
@@ -132,7 +126,22 @@ class ForkHistory(unittest.TestCase):
         view = dict(position=dict(revision=9, member_id=1, applied=3, raft_index=3), unit=None,
                     process=[cid, "running"])
         args = argparse.Namespace(from_db=False, bump_revision=1000, start_timeout=1)
-        read = mock.Mock(side_effect=record) if isinstance(record, Exception) else mock.Mock(return_value=record)
+
+        def ctl(where, command, *argv, **kw):
+            self.assertEqual(where, "local")
+            if command == "snapshot":
+                return
+            if command == "get":
+                self.assertEqual(argv, ("--", KEY_GEN))
+                if isinstance(record, Exception):
+                    raise record
+                kv = dict(key=b64(KEY_GEN), value=b64(json.dumps(record)), version=1,
+                          create_revision=4, mod_revision=7)
+                return dict(header=dict(cluster_id=195, member_id=1, revision=1009), count=1, kvs=[kv])
+            self.assertEqual(command, "txn")
+            return dict(succeeded=True, header=dict(cluster_id=195, member_id=1, revision=1010))
+
+        node.ctl.side_effect = ctl
         with mock.patch.dict(tool["cmd_promote"].__globals__, {
             "Node": lambda _: node,
             "require_peer_down": mock.Mock(),
@@ -140,14 +149,25 @@ class ForkHistory(unittest.TestCase):
             "promotion_gate": lambda *a: True,
             "snapshot_position": lambda *a: dict(revision=9, totalKey=2, hash=1),
             "recovery_process": lambda *a: [cid, "exited"],
-            "wait_member": lambda *a: dict(cluster_id="c3"),
+            "wait_member": lambda *a: dict(cluster_id="c3", member_id=1, role="lead", revision=1009),
             "facts": lambda *a: dict(revision=1009),
-            "gen_record": read,
             "say": mock.Mock(),
         }):
+            if isinstance(record, Exception):
+                with self.assertRaises(tool["EtcdError"]):
+                    tool["cmd_promote"](args)
+                self.assertIn("promoting", st)
+                self.assertEqual([c.args[1] for c in node.ctl.call_args_list], ["snapshot", "get"])
+                return
             self.assertEqual(tool["cmd_promote"](args), 0)
         self.assertEqual(st["cluster_id"], "c3")
-        return written_record(node.ctl)
+        self.assertNotIn("promoting", st)
+        self.assertEqual([c.args[1] for c in node.ctl.call_args_list], ["snapshot", "get", "txn"])
+        compare, put, failure = node.ctl.call_args.kwargs["stdin"].decode().split("\n\n")
+        self.assertEqual(compare, 'mod("%s") = "7"' % KEY_GEN)
+        self.assertFalse(failure.strip())
+        self.assertTrue(put.startswith("put %s " % KEY_GEN))
+        return json.loads(json.loads(put.split(" ", 2)[2]))
 
     def test_promote_keeps_the_earlier_forks(self):
         first = dict(cluster="c1", gen=2, revision=4)
@@ -159,9 +179,8 @@ class ForkHistory(unittest.TestCase):
         rec = self.promote(dict(gen=2, lead="b", how="promote", from_revision=4))
         self.assertEqual(rec["forks"], [dict(gen=2, revision=4), dict(cluster="c2", gen=3, revision=9)])
 
-    def test_an_unreadable_record_does_not_stop_a_recovery(self):
-        rec = self.promote(tool["InvalidReply"]("local", "invalid generation record"))
-        self.assertEqual(rec["forks"], [dict(cluster="c2", gen=3, revision=9)])
+    def test_an_unreadable_record_never_authorizes_discarding_the_earlier_forks(self):
+        self.promote(tool["InvalidReply"]("local", "invalid generation record"))
 
 
 if __name__ == "__main__":

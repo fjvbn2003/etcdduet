@@ -93,12 +93,16 @@ def endpoint_reply(records, key, where):
             or not isinstance(records[0].get(key), dict)):
         raise InvalidReply(where, "expected one etcd %s response" % key)
     body = records[0][key]
+    return body, checked_header(body, where)
+
+
+def checked_header(body, where):
     header = body.get("header")
     if (not isinstance(header, dict)
             or any(type(header.get(k)) is not int or not 0 < header[k] < 2 ** 64 for k in ("cluster_id", "member_id"))
             or type(header.get("revision")) is not int or not 0 < header["revision"] < 2 ** 63):
         raise InvalidReply(where, "missing or invalid etcd identity or revision")
-    return body, header
+    return header
 
 
 def write_private(path, text, exclusive=False):
@@ -581,7 +585,10 @@ def get_key(node, where, key, timeout=5, via=None, grace=20):
 
 
 def gen_record(node, where, timeout=5, via=None, grace=20):
-    v = get_key(node, where, KEY_GEN, timeout, via, grace)
+    return parse_generation(get_key(node, where, KEY_GEN, timeout, via, grace), where)
+
+
+def parse_generation(v, where):
     if v is None:
         return {}
     try:
@@ -594,10 +601,24 @@ def gen_record(node, where, timeout=5, via=None, grace=20):
         raise InvalidReply(where, "invalid generation record. Inspect membership before continuing.")
 
 
-def put_gen(node, where, gen, lead, how, extra=None, via=None):
+def put_gen(node, where, gen, lead, how, extra=None, via=None, expected=None):
     rec = {"gen": gen, "lead": lead, "since": now_utc(), "how": how}
     rec.update(extra or {})
-    node.ctl(where, "put", "--", KEY_GEN, json.dumps(rec, sort_keys=True), via=via)
+    value = json.dumps(rec, sort_keys=True)
+    if expected is None:
+        node.ctl(where, "put", "--", KEY_GEN, value, via=via)
+    else:
+        # A switch can land between reading the restored generation and writing its replacement.
+        # No fallback PUT, even if the result of the transaction itself was lost.
+        endpoint, revision = expected
+        txn = 'mod("%s") = "%d"\n\nput %s %s\n\n\n' % (KEY_GEN, revision, KEY_GEN, json.dumps(value))
+        result = node.ctl(where, "txn", stdin=txn.encode())
+        if not isinstance(result, dict) or result.get("succeeded") is not True:
+            raise EtcdError(where, "generation changed or the write was not confirmed. Keep the old lead fenced and check status.")
+        header = checked_header(result, where)
+        if (header["cluster_id"] != int(endpoint["cluster_id"], 16) or header["member_id"] != endpoint["member_id"]
+                or header["revision"] <= max(endpoint["revision"], revision)):
+            raise InvalidReply(where, "cannot confirm the generation write on this member. Keep the old lead fenced.")
     return rec
 
 
@@ -617,17 +638,24 @@ def new_lead_unseen(st):
     return bool(st.get("promoting")) and st["promoting"]["cluster"] == st.get("cluster_id")
 
 
-def record_revision(node):
-    """The revision at which this cluster's generation record was written, 0 if there is none."""
-    j = node.ctl("local", "get", "--consistency=s", "--", KEY_GEN)
+def promotion_record(node, f):
+    """Read the generation and its modification revision together, from the lead we just checked."""
+    reply = node.ctl("local", "get", "--", KEY_GEN)
     try:
-        return int(j["kvs"][0]["mod_revision"])
-    except (KeyError, IndexError, TypeError, ValueError):
-        return 0
+        revision = reply["header"]["revision"]
+        if type(revision) is not int or not f["revision"] <= revision < 2 ** 63:
+            raise ValueError
+        rows, more = range_records(reply, KEY_GEN.encode(), revision, f, 1)
+        if more or not rows or rows[0][0] != KEY_GEN.encode():
+            raise ValueError
+        value, mod = rows[0][1][:2]
+        return parse_generation(value.decode("utf-8"), "local"), mod
+    except (KeyError, TypeError, ValueError):
+        raise InvalidReply("local", "cannot confirm the generation and its revision. Inspect both nodes.")
 
 
-def finish_promotion(node, f, rec):
-    """The last step of `promote`: write the new generation into the new cluster, whose record `rec` is still the old one."""
+def write_promotion(node, f, rec, expected):
+    """Complete a fresh or interrupted promotion under the observed key revision."""
     st = node.st
     st["cluster_id"] = f["cluster_id"]          # first: once the record is there, a follow can join and `guard` compares this
     node.save()
@@ -635,7 +663,9 @@ def finish_promotion(node, f, rec):
     if done:                    # missing when an earlier version of this tool was interrupted
         forks.append({"cluster": done["cluster"], "gen": st["gen"], "revision": done["revision"]})
         extra = {"from_revision": done["revision"], "bumped": done["bumped"]}
-    put_gen(node, "local", st["gen"], node.member(), "promote", dict(extra, **({"forks": forks} if forks else {})))
+    if forks:
+        extra["forks"] = forks
+    put_gen(node, "local", st["gen"], node.member(), "promote", extra, expected=expected)
     stop_point("promote-written")
     st.pop("promoting", None)
     node.save()
@@ -644,20 +674,36 @@ def finish_promotion(node, f, rec):
 def finish_if_stopped(node, f):
     """Complete a promotion that this node's own settings confirm. Returns the line to print, or None."""
     st = node.st
-    if f["role"] != "lead" or st.get("role") != "lead":
+    if f["role"] != "lead" or st.get("role") != "lead" or not finish_promotion(node, f, resume=True):
         return None
-    rec, done = gen_record(node, "local"), st.get("promoting")
-    if done and record_revision(node) > done["revision"]:
+    return "the promotion of this node had stopped half way. It is complete now: generation %d, cluster %s" % (st["gen"], f["cluster_id"])
+
+
+def finish_promotion(node, f, *, resume):
+    """Return True only after writing this generation. Do not report a later switch as our own success."""
+    st = node.st
+    done = st.get("promoting")
+    if not resume and not done:
+        raise InvalidReply("local", "missing promotion state. Inspect both nodes.")
+    if done and (f["cluster_id"] == done["cluster"] or st["cluster_id"] not in (done["cluster"], f["cluster_id"])):
+        raise InvalidReply("local", "cannot identify the replacement cluster. Keep the old lead fenced.")
+    rec, written = promotion_record(node, f)
+    if done and written > done["revision"]:
+        if not resume:
+            raise InvalidReply("local", "the generation changed during promotion. Check status before continuing.")
         # A record from after the restored revision was written in the new cluster, by this promotion or by a later
         # `switch` or `expand`. Only the note is left over, and writing again would undo those.
         st["cluster_id"] = f["cluster_id"]
         del st["promoting"]
         node.save()
-        return None
-    if not done and not (unrecorded_lead(node, "local", f, rec) and st["gen"] > rec["gen"]):
-        return None
-    finish_promotion(node, f, rec)
-    return "the promotion of this node had stopped half way. It is complete now: generation %d, cluster %s" % (st["gen"], f["cluster_id"])
+        return False
+    if done:
+        if rec["gen"] != st["gen"] - 1 or rec["lead"] != st["peer"]:
+            raise InvalidReply("local", "unexpected generation in the restored copy. Keep the old lead fenced.")
+    elif not (unrecorded_lead(node, "local", f, rec) and st["gen"] > rec["gen"]):
+        return False
+    write_promotion(node, f, rec, expected=(f, written))
+    return True
 
 
 def refuse_unrecorded(node, peer, rec, roster=None):
@@ -2677,11 +2723,7 @@ def cmd_promote(args):
         die("could not start the prepared lead. Keep clients isolated and check the runtime and generation.", 1)
     f = wait_member(node, args.start_timeout, "lead")
     stop_point("promote-started")
-    try:
-        rec = gen_record(node, "local")
-    except EtcdError:
-        rec = {}                # never stop a recovery for this; `salvage` asks for --since where the history is missing
-    finish_promotion(node, f, rec)
+    finish_promotion(node, f, resume=False)
     say("PROMOTED in %.0f ms: this node leads generation %d, a new cluster %s, built from its %s"
         % ((time.monotonic() - t0) * 1000, gen, f["cluster_id"], how))
     say("%d keys as of revision %d; the revision is now %d. The copy this node had as a learner is kept in %s."

@@ -1,6 +1,8 @@
 """Recovery must require a fresh, state-bound decision by the operator."""
 
 import argparse
+import base64
+import json
 import contextlib
 import io
 import os
@@ -557,6 +559,141 @@ class QuadletIdentity(unittest.TestCase):
             p(self.node)
 
 
+class GenerationAtRestart(unittest.TestCase):
+    """A later switch can happen while an interrupted promote still has a local note."""
+
+    def setUp(self):
+        self.node = mock.Mock(st={"role": "lead", "gen": 2, "peer": "a", "cluster_id": "a0",
+                                  "promoting": {"cluster": "a0", "revision": 42, "bumped": 0}})
+        self.node.member.return_value = "b"
+        self.lead = {"role": "lead", "cluster_id": "b0", "member_id": 9, "revision": 42}
+        self.header = dict(cluster_id=176, member_id=9, revision=43)
+        self.record = dict(gen=1, lead="a")
+        self.kv = dict(key=self.enc(tool["KEY_GEN"]), value=self.enc(json.dumps(self.record)),
+                       version=1, create_revision=7, mod_revision=7)
+        self.read = dict(header=self.header, count=1, kvs=[self.kv])
+
+    @staticmethod
+    def enc(value):
+        return base64.b64encode(value.encode()).decode()
+
+    def resume(self):
+        return tool["finish_if_stopped"](self.node, self.lead)
+
+    def test_unverified_revision_or_identity_never_authorizes_a_write(self):
+        for reply in (
+            dict(self.read, header={}), dict(self.read, count=True),
+            dict(self.read, header=dict(self.header, member_id=8)),
+            dict(self.read, header=dict(self.header, cluster_id=160)),
+            dict(self.read, header=dict(self.header, revision=41)),
+            dict(self.read, kvs=[dict(self.kv, key=self.enc("other"))]),
+            dict(self.read, kvs=[dict(self.kv, mod_revision=None)]),
+            dict(self.read, kvs=[dict(self.kv, mod_revision=0)]),
+            dict(self.read, kvs=[dict(self.kv, mod_revision=44)]),
+            dict(self.read, kvs=[dict(self.kv, mod_revision="7")]),
+            dict(self.read, kvs=[dict(self.kv, mod_revision=True)]),
+        ):
+            with self.subTest(reply=reply):
+                self.node.reset_mock()
+                self.node.ctl.return_value = reply
+                with self.assertRaises(tool["EtcdError"]):
+                    self.resume()
+                self.assertIn("promoting", self.node.st)
+                self.node.save.assert_not_called()
+                self.assertTrue(all(c.args[1] == "get" for c in self.node.ctl.call_args_list))
+
+    def test_reading_a_later_switch_drops_only_the_local_note(self):
+        self.kv.update(mod_revision=43, value=self.enc(json.dumps(dict(gen=3, lead="a"))))
+        self.node.ctl.return_value = self.read
+        self.assertIsNone(self.resume())
+        self.assertNotIn("promoting", self.node.st)
+        self.node.ctl.assert_called_once()
+
+    def test_a_late_switch_wins_the_race(self):
+        def ctl(where, action, *args, **kwargs):
+            if action == "get":
+                return self.read
+            self.assertEqual(action, "txn")
+            self.assertIn(('mod("%s") = "7"' % tool["KEY_GEN"]).encode(), kwargs["stdin"])
+            return {"header": self.header}     # etcd omits succeeded on compare failure
+
+        self.node.ctl.side_effect = ctl
+        with self.assertRaises(tool["EtcdError"]):
+            self.resume()
+        self.assertIn("promoting", self.node.st)
+        self.assertEqual(self.node.ctl.call_count, 2)
+
+    def test_old_cluster_is_not_the_replacement(self):
+        self.node.ctl.return_value = self.read
+        self.lead.update(cluster_id="a0")
+        self.header.update(cluster_id=160)
+        with self.assertRaises(tool["EtcdError"]):
+            self.resume()
+        self.node.save.assert_not_called()
+        self.assertIn("promoting", self.node.st)
+
+    def test_the_first_completion_requires_its_own_snapshot(self):
+        for reply in (dict(self.read, count=0, kvs=[]),
+                      dict(self.read, kvs=[dict(self.kv, mod_revision=43)]),
+                      dict(self.read, kvs=[dict(self.kv, value=self.enc(json.dumps(dict(gen=3, lead="a"))))]),
+                      dict(self.read, kvs=[dict(self.kv, value=self.enc(json.dumps(dict(gen=1, lead="elsewhere"))))])):
+            with self.subTest(reply=reply):
+                self.node.reset_mock()
+                self.node.ctl.return_value = reply
+                with self.assertRaises(tool["EtcdError"]):
+                    tool["finish_promotion"](self.node, self.lead, resume=False)
+                self.assertIn("promoting", self.node.st)
+                self.node.save.assert_not_called()
+                self.assertEqual([c.args[1] for c in self.node.ctl.call_args_list], ["get"])
+
+    def test_no_unconditional_write_if_the_first_read_or_write_fails(self):
+        failed = tool["EtcdError"]("local", "unavailable")
+        for replies in ([failed], [self.read, failed], [self.read, {"header": self.header}]):
+            with self.subTest(replies=replies):
+                self.node.reset_mock()
+                self.node.ctl.side_effect = replies
+                with self.assertRaises(tool["EtcdError"]):
+                    tool["finish_promotion"](self.node, self.lead, resume=False)
+                self.assertIn("promoting", self.node.st)
+                self.assertEqual([c.args[1] for c in self.node.ctl.call_args_list], ["get", "txn"][:len(replies)])
+
+    def test_confirm_the_transaction_on_the_member_that_was_read(self):
+        for response in ({"succeeded": True},
+                         {"succeeded": True, "header": dict(self.header, cluster_id=160)},
+                         {"succeeded": True, "header": dict(self.header, member_id=1)},
+                         {"succeeded": True, "header": dict(self.header, revision=True)},
+                         {"succeeded": True, "header": dict(self.header, revision=42)},
+                         {"succeeded": 1, "header": dict(self.header, revision=44)}):
+            with self.subTest(response=response):
+                self.node.reset_mock()
+                self.node.ctl.side_effect = [self.read, response]
+                with self.assertRaises(tool["EtcdError"]):
+                    self.resume()
+                self.assertIn("promoting", self.node.st)
+                self.assertEqual([c.args[1] for c in self.node.ctl.call_args_list], ["get", "txn"])
+
+    def test_the_first_write_checks_the_modification_revision_too(self):
+        self.node.ctl.side_effect = [self.read, dict(succeeded=True, header=dict(self.header, revision=44))]
+        self.assertTrue(tool["finish_promotion"](self.node, self.lead, resume=False))
+        self.assertEqual([c.args[1] for c in self.node.ctl.call_args_list], ["get", "txn"])
+        self.assertNotIn("promoting", self.node.st)
+        compare = self.node.ctl.call_args.kwargs["stdin"].splitlines()[0].decode()
+        self.assertEqual(compare, 'mod("%s") = "7"' % tool["KEY_GEN"])
+
+    def test_complete_the_record_under_its_observed_revision(self):
+        self.node.ctl.side_effect = [self.read, dict(succeeded=True, header=dict(self.header, revision=44))]
+        self.assertIn("generation 2", self.resume())
+        self.assertNotIn("promoting", self.node.st)
+        call = self.node.ctl.call_args_list[-1]
+        self.assertEqual(call.args, ("local", "txn"))
+        compare, success, failure = call.kwargs["stdin"].decode().split("\n\n")
+        self.assertEqual(compare, 'mod("%s") = "7"' % tool["KEY_GEN"])
+        self.assertFalse(failure.strip())
+        self.assertTrue(success.startswith("put %s " % tool["KEY_GEN"]))
+        rec = json.loads(json.loads(success.split(" ", 2)[2]))
+        self.assertEqual((rec["lead"], rec["gen"], rec["from_revision"]), ("b", 2, 42))
+
+
 class StoppedPromotion(unittest.TestCase):
     """The new cluster is complete before its generation record is. An interruption in between must not stay hidden."""
 
@@ -570,14 +707,14 @@ class StoppedPromotion(unittest.TestCase):
         self.written = 7        # the revision of the record: up to 42 it came with the restored copy
         self.names = [{"id": 1, "name": "b"}]
         patch = mock.patch.dict(tool["finish_if_stopped"].__globals__, put_gen=self.put, members=lambda *a: self.names,
-                                record_revision=lambda _: self.written, gen_record=lambda *a, **kw: dict(self.record))
+                                promotion_record=lambda *a: (dict(self.record), self.written))
         patch.start()
         self.addCleanup(patch.stop)
 
     def test_up_completes_the_record_once(self):
         self.assertIn("generation 2", tool["finish_if_stopped"](self.node, self.lead))
         self.put.assert_called_once_with(self.node, "local", 2, "b", "promote", {
-            "from_revision": 42, "bumped": 1000000, "forks": [{"cluster": "old", "gen": 2, "revision": 42}]})
+            "from_revision": 42, "bumped": 1000000, "forks": [{"cluster": "old", "gen": 2, "revision": 42}]}, expected=(self.lead, 7))
         self.assertEqual((self.node.st["cluster_id"], "promoting" in self.node.st), ("new", False))
         self.record = {"gen": 2, "lead": "b"}
         self.assertIsNone(tool["finish_if_stopped"](self.node, self.lead))
@@ -586,7 +723,7 @@ class StoppedPromotion(unittest.TestCase):
     def test_a_note_of_an_earlier_version_is_not_needed_and_the_revision_is_not_invented(self):
         del self.node.st["promoting"]
         self.assertTrue(tool["finish_if_stopped"](self.node, self.lead))
-        self.put.assert_called_once_with(self.node, "local", 2, "b", "promote", {})
+        self.put.assert_called_once_with(self.node, "local", 2, "b", "promote", {}, expected=(self.lead, 7))
 
     def test_only_a_lead_whose_own_settings_say_so_takes_the_record(self):
         for st, role in (({"role": "follow"}, "lead"), ({"promoting": None, "gen": 1}, "lead"), ({}, "voter"), ({}, "follow")):
