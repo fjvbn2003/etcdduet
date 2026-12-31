@@ -350,8 +350,8 @@ Limits:
 `switch` makes the node it runs on the lead. It is run on the follow:
 
 ```text
-marker key arrives here -> intent key -> member promote (this node becomes a voter) -> move-leader to this node -> generation record
-           -> this node's state file says "lead" -> member remove (the old lead) -> the old lead's etcd stops itself
+marker key arrives here -> intent key -> member promote (this node becomes a voter) -> this node has applied its vote
+           -> move-leader to this node -> generation record -> this node's state file says "lead" -> member remove (the old lead) -> the old lead's etcd stops itself
 ```
 
 and then, on the other server, `rejoin --yes` brings the old lead back as the
@@ -368,6 +368,13 @@ one that records it, and it records it before the step that makes it the only
 voting member. The other mistake, a removed old lead that still believes it
 leads, is harmless: `guard` treats it with the strict rule, and etcd itself
 refuses to run a removed member.
+
+`member promote` returns when the old lead has applied the change, which can be
+before this node has. etcd on a node that still sees itself as a learner drops
+the request to take over, logs "is unpromotable and can not campaign", and
+`move-leader` waits until it times out. `switch` therefore asks its own etcd
+first. On a pair without writes and with the follow's disk limited to 20 writes
+a second, 6 of 6 switches failed without this step and 6 of 6 worked with it.
 
 Between `member promote` and `member remove` the cluster has two voting
 members, which is the fragile configuration this tool exists to avoid. The

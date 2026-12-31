@@ -183,7 +183,8 @@ class ManualSwitch(unittest.TestCase):
             "members": listing,
             "gen_record": lambda *args: self.record,
             "say": lambda *args: None,
-            "facts": lambda _, where, *args: dict(self.local, raft_index=self.log[where], applied=self.log[where]),
+            "facts": getattr(self, "facts", None) or (
+                lambda _, where, *args: dict(self.local, raft_index=self.log[where], applied=self.log[where])),
         }), mock.patch("sys.stderr"):
             return self.cmd(self.args)
 
@@ -258,6 +259,37 @@ class ManualSwitch(unittest.TestCase):
         self.assertEqual(sum(("move-leader" in x) for x in calls), 1)
         self.assertEqual(sum(("remove" in x) for x in calls), 1)
         self.node.save.assert_called_once()
+
+    def slow_vote(self, answers):
+        """Run a switch while this node answers `endpoint status` with these values of isLearner, the last one for good."""
+        asked = []
+
+        def status(_, where, *args):
+            if where == "local" and ("member", "promote", "b") in [c[0][1:] for c in self.node.ctl.call_args_list]:
+                self.assertFalse(any("move-leader" in c[0] for c in self.node.ctl.call_args_list))
+                asked.append(answers.pop(0) if len(answers) > 1 else answers[0])
+                if isinstance(asked[-1], Exception):
+                    raise asked[-1]
+                return dict(self.me, learner=asked[-1], raft_index=10, applied=10)
+            return dict(self.local, raft_index=10, applied=10)
+        with mock.patch.object(self, "facts", status, create=True):
+            try:
+                return self.run_switch([(self.me, self.peer), (self.local, self.remote)], [self.initial, self.voters]), asked
+            except SystemExit as e:
+                return e.code, asked
+
+    def test_ask_for_the_lead_only_after_this_node_applied_its_vote(self):
+        # etcd on a member that is still a learner in its own view drops the request to take over.
+        rc, asked = self.slow_vote([True, tool["EtcdError"]("local", "context deadline exceeded"), True, False])
+        self.assertEqual((rc, len(asked)), (0, 4))
+        self.assertEqual(sum("move-leader" in c[0] for c in self.node.ctl.call_args_list), 1)
+
+    def test_do_not_ask_for_the_lead_when_the_vote_is_never_applied(self):
+        rc, asked = self.slow_vote([True])
+        self.assertEqual(rc, 1)
+        self.assertGreater(len(asked), 1)
+        self.assertFalse(any("move-leader" in c[0] or "remove" in c[0] for c in self.node.ctl.call_args_list))
+        self.node.save.assert_not_called()
 
     def test_switch_keeps_the_fork_history_of_earlier_promotes(self):
         fork = dict(cluster="c1", gen=2, revision=4)
