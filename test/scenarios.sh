@@ -988,6 +988,14 @@ expect() {
   if [ "$rc" = "$want" ]; then case "$out" in *"$text"*) ok "$1 on $n: exit $rc, $(echo "$out" | grep -F -- "$text" | head -1 | sed 's/^ *//' | cut -c1-230)"; return 0;; esac; fi
   bad "$* on $n: expected exit $want and '$text', got exit $rc"; echo "$out" | ind; return 1
 }
+# refused NODE TEXT OTHER COMMAND...: exit 1 with either text, judged on one run
+refused() {
+  local n=$1 text=$2 other=$3 either="'$2' or '$3'" out rc; shift 3
+  out=$("E$n" "$@" 2>&1); rc=$?
+  case "$out" in *"$text"*) ;; *) text=$other;; esac
+  if [ $rc = 1 ]; then case "$out" in *"$text"*) ok "$1 on $n: exit 1, $(echo "$out" | grep -F -- "$text" | head -1 | cut -c1-230)"; return 0;; esac; fi
+  bad "$* on $n: expected exit 1 and $either, got exit $rc"; echo "$out" | ind; return 1
+}
 # stopped NODE POINT COMMAND...: the command ends at this point as if it had been killed
 stopped() {
   local n=$1 point=$2 rc; shift 2
@@ -1280,21 +1288,18 @@ e26() { echo "== e26 a promote that stops half way"
   # A is taken into service again.
   expect a 0 "node up as lead" up --when-peer-unreachable start --peer-fenced "test-$RIG"
   expect b 1 "the peer is a lead too" up
-  # B loses the client link. Probe the published peer port from this host:
-  # the same Podman version can forward it here or reset it on another host.
+  # B loses the client link to A, whose etcd still runs. B must stay down whatever A's peer port does.
   $CT network disconnect "$RIG-link" "$RIG-a"
-  local reply
-  reply=$($P peerport a node)
-  if [[ $reply =~ ^200[[:space:]]cluster[[:space:]][1-9a-fA-F][0-9a-fA-F]{0,15}$ ]]; then
-    expect b 1 "the old lead's peer port still answers" up
-    expect b 1 "the old lead's peer port still answers" up --when-peer-unreachable start --peer-fenced "test-$RIG"
-  elif [[ $reply = ConnectionResetError:* || $reply = SSLEOFError:* || $reply = RemoteDisconnected:* ]]; then
-    # A reset is not proof that A stopped.
-    expect b 1 "the peer cannot confirm the generation" up
-    expect b 1 "cannot validate the peer port" up --when-peer-unreachable start --peer-fenced "test-$RIG"
+  local reply forwarded="the old lead's peer port still answers"
+  reply=$($P peerport a node); echo "  A's peer port from this host: $reply"
+  if [ "$CT" = docker ]; then
+    expect b 1 "$forwarded" up
+    expect b 1 "$forwarded" up --when-peer-unreachable start --peer-fenced "test-$RIG"
   else
-    bad "unexpected response from A's peer port after disconnect: $reply"
-    return
+    # Rootless Podman 4.9.3 forwards the published port or resets it, and both can happen within seconds.
+    # A reset is not proof that A stopped.
+    refused b "$forwarded" "the peer cannot confirm the generation" up
+    refused b "$forwarded" "cannot validate the peer port" up --when-peer-unreachable start --peer-fenced "test-$RIG"
   fi
   [ "$(state b)" = running ] && bad "both nodes accept writes" || ok "B is still stopped"
   $CT kill -s KILL "$RIG-a" >/dev/null

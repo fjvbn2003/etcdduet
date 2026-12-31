@@ -1250,18 +1250,17 @@ part of the repository.
 
 `promote` ends as if it had been killed: before the new lead starts, after it
 started, and after it wrote the generation record. In the first pass the old
-lead runs again. We cut B's link to its client port and probe the published
-peer port from the host. With rootless Podman 4.9.3 we have seen both a
-valid cluster ID and a reset at that port. We check the reason for each
-refusal against that probe. Even with a fencing statement, B must stay
-stopped in either case. An unexpected probe result fails the test.
+lead runs again and B loses the link to its client port. B must stay stopped,
+with a fencing statement too. On Docker the published peer port still answers
+this host, and B must say so. Rootless Podman 4.9.3 forwards that port or resets
+it, and both can happen within seconds, so there B may name either reason.
 
-A fourth pass removes the
-note about the running promotion from `state.json`, as an earlier version
-would have left it. Each time the old lead must not join before the record is
-complete, `up` on the new lead must complete it, and the new lead must be able
-to restart next to its follow. `salvage` must still find the one write that
-only the old lead had. In the fourth pass it has to ask for `--since`.
+A fourth pass removes the note about the running promotion from `state.json`,
+as an earlier version would have left it. Each time the old lead must not join
+before the record is complete, `up` on the new lead must complete it, and the
+new lead must be able to restart next to its follow. `salvage` must still find
+the one write that only the old lead had. In the fourth pass it has to ask for
+`--since`.
 
 <a id="e27"></a>
 
