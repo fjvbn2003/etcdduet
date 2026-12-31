@@ -150,7 +150,7 @@ network and volume, and ports 42379 and 42380.
 
 | File | What it is |
 |---|---|
-| `test/scenarios.sh` | The scenarios e01 to e25 (e13, e17 and e18 are not in it; see [docs/scenarios.md](docs/scenarios.md#not-measured)). This is the test suite. |
+| `test/scenarios.sh` | The scenarios e01 to e27 (e13, e17 and e18 are not in it; see [docs/scenarios.md](docs/scenarios.md#not-measured)). This is the test suite. |
 | `test/lib.sh` | The rig: two nodes started with the real `etcdduet up`, and the link between them. |
 | `test/probe.py` | The application's side: a client of etcd's JSON gateway that counts what was acknowledged. |
 | `test/explore/e00.sh` | The exploration that settled how `promote` works. It uses plain etcd without TLS, on its own containers (`ed-x-*`) and network (10.112.9.0/24). |

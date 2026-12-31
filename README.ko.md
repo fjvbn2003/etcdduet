@@ -197,7 +197,7 @@ bin/etcdduet check --prometheus --max-lag-entries 100
 | 명령 | 하는 일 | 종료 코드 |
 |---|---|---|
 | `secret --host A --host B --out FILE` | 사설 CA, 인증서, root 비밀번호를 권한 0600인 파일 하나로 | 0 |
-| `up` | 처음에는 `--role lead` 또는 `--role follow`([`expand`](docs/three-members.ko.md)에서는 `third`)로 노드를 구성하고 띄웁니다. 그 뒤에는 `guard`가 허락하면 원래 역할로 다시 띄웁니다 | 0 올라옴, 1 거절 또는 응답 없음 |
+| `up` | 처음에는 `--role lead` 또는 `--role follow`([`expand`](docs/three-members.ko.md)에서는 `third`)로 노드를 구성하고 띄웁니다. 그 뒤에는 `guard`가 허락하면 원래 역할로 다시 띄웁니다. `--image NEW --set-image`로 [이미지를 바꿉니다](docs/operations.ko.md#etcd-이미지-바꾸기) | 0 올라옴, 1 거절 또는 응답 없음 |
 | `down` | 컨테이너를 지웁니다. 자료와 설정은 남습니다 | 0 |
 | `guard` | 이 노드의 etcd를 띄워도 되는가. 상대가 어느 세대의 lead인지 묻습니다 | 0 된다, 1 안 된다 |
 | `check [--json] [--max-lag-entries N]` | 읽기 전용 복제 상태 점검. `--prometheus` 출력도 지원합니다. | 0 정상, 1 이상 |

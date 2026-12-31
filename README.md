@@ -203,7 +203,7 @@ To try a partition on a disposable pair, run
 | Command | What it does | Exit |
 |---|---|---|
 | `secret --host A --host B --out FILE` | A private CA, the certificates and root's password in one file of mode 0600 | 0 |
-| `up` | First time, with `--role lead` or `--role follow` (`third` for [`expand`](docs/three-members.md)): set the node up and start it. Later: restart it as whatever it was, if `guard` agrees | 0 up, 1 refused or not answering |
+| `up` | First time, with `--role lead` or `--role follow` (`third` for [`expand`](docs/three-members.md)): set the node up and start it. Later: restart it as whatever it was, if `guard` agrees. `--image NEW --set-image` [changes the image](docs/operations.md#change-the-etcd-image) | 0 up, 1 refused or not answering |
 | `down` | Remove the container. Data and config stay | 0 |
 | `guard` | May this node's etcd start? Asks the peer which generation it leads | 0 yes, 1 no |
 | `check [--json] [--max-lag-entries N]` | Read-only replication checks. Also accepts `--prometheus`. | 0 healthy, 1 degraded |

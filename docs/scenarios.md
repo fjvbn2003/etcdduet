@@ -22,6 +22,7 @@ will do: see [Test hosts](#test-hosts) and [Not measured](#not-measured).
   [e05](#e05) [e06](#e06) [e07](#e07) [e08](#e08) [e09](#e09) [e10](#e10)
   [e11](#e11) [e12](#e12) [e14](#e14) [e15](#e15) [e16](#e16) [e19](#e19)
   [e20](#e20) [e21](#e21) [e22](#e22) [e23](#e23) [e24](#e24) [e25](#e25)
+  [e26](#e26) [e27](#e27)
 - [Where the measurement differed from the plan](#plan)
 - [Where etcd differed from its documentation, or surprised](#upstream)
 - [Not measured](#not-measured)
@@ -1242,6 +1243,32 @@ this happened to;
 [run 0](../test/results/0.1.0-arm64-docker-run0-bridge-link.log) is kept as
 the example. The counts in the table come from a test script that is not
 part of the repository.
+
+<a id="e26"></a>
+
+## e26: a promotion that stops half way
+
+`promote` ends as if it had been killed: before the new lead starts, after it
+started, and after it wrote the generation record. In the first pass the old
+lead then runs again, and this host reaches only its peer port. The new lead
+must stay stopped until the old one is gone. With rootless Podman 4.9.3 the
+published peer port of the old lead resets every connection in this step, and the
+new lead must stay stopped for that reason. A fourth pass removes the
+note about the running promotion from `state.json`, as an earlier version
+would have left it. Each time the old lead must not join before the record is
+complete, `up` on the new lead must complete it, and the new lead must be able
+to restart next to its follow. `salvage` must still find the one write that
+only the old lead had. In the fourth pass it has to ask for `--since`.
+
+<a id="e27"></a>
+
+## e27: another etcd image
+
+Both nodes change the image, the follow first. `up --image NEW` alone, an image
+that the host does not have, and `--set-image` next to an existing container
+must be refused. By default the
+first image is a second tag of the same one. `ETCDDUET_TEST_OLD_IMAGE` names a
+real older one.
 
 <a id="plan"></a>
 

@@ -114,12 +114,14 @@ class CheckReplication(unittest.TestCase):
                 return lead
             self.polls += 1
             return reads.pop(0) if len(reads) > 1 else reads[0]
-        node = mock.Mock(st=dict(initialised=True), mnt="")
-        node.ctl.return_value = dict(members=[dict(ID=1), dict(ID=2, isLearner=True)])
+        node = mock.Mock(st=dict(initialised=True, peer="b"), mnt="")
+        node.member.return_value = "a"
+        node.ctl.return_value = dict(members=[dict(ID=1, name="10.0.0.2"), dict(ID=2, isLearner=True)])
         args = argparse.Namespace(json=True, prometheus=False, timeout=1, max_lag_entries=options.get("limit"))
         out = io.StringIO()
         with mock.patch.dict(tool["cmd_check"].__globals__, {
             "Node": lambda *a, **kw: node, "check_endpoint": ask, "cert_end": lambda _: 1e11,
+            "gen_record": lambda *a: {"gen": 2, "lead": options.get("record", "a" if options.get("on") == "lead" else "b")},
         }), contextlib.redirect_stdout(out):
             rc = tool["cmd_check"](args)
         report = json.loads(out.getvalue())
@@ -142,6 +144,13 @@ class CheckReplication(unittest.TestCase):
                 report = self.check(20, None, 20, later)
                 self.assertEqual(report["reasons"], [])
                 self.assertEqual(report["metrics"]["lag_entries"], 10)
+
+    def test_a_record_that_names_another_lead_is_a_fault_on_both_nodes(self):
+        for on, record in (("lead", "b"), ("follow", "a")):
+            with self.subTest(on=on):
+                self.assertEqual(self.check(30, on=on, record=record)["reasons"], ["leader_mismatch"])
+        # --peer can be another name for the address that the lead gives itself.
+        self.assertEqual(self.check(30, on="follow", record="10.0.0.2")["reasons"], [])
 
     def test_no_second_look_without_a_gap(self):
         self.assertEqual(self.check(30)["reasons"], [])
@@ -408,6 +417,38 @@ class Preview(unittest.TestCase):
             self.assertNotEqual(p.returncode, 0)
             self.assertIn(b"saved port", p.stderr)
             self.assertEqual(json.loads(state.read_text()), current)
+
+    def test_existing_node_never_ignores_another_image(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp, "state.json")
+            state.write_text(json.dumps(dict(name="test", initialised=True, role="lead", data="test-data", publish=[], image="old:1")))
+            # A runtime that has this node's container, stopped.
+            fake = Path(tmp, "bin", "docker")
+            fake.parent.mkdir()
+            fake.write_text("#!/bin/sh\n[ \"$1 $3\" = 'image gone:3' ] && exit 1\necho '%s|exited|now|false|[no]'\n" % ("a" * 64))
+            fake.chmod(0o755)
+            before = state.read_text()
+
+            def up(*more, **env):
+                return subprocess.run([sys.executable, str(CLI), "up", "--name", "test", "--runtime", "docker", "--conf", tmp, *more],
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=9,
+                                      env=dict(os.environ, PATH=str(fake.parent) + ":" + os.environ["PATH"], **env))
+            p = up("--dry-run", "--image", "new:2")
+            self.assertEqual(p.returncode, 1, p.stdout)
+            self.assertIn(b"up --image new:2 --set-image", p.stderr)
+            self.assertEqual(up("--dry-run", "--set-image").returncode, 1)
+            p = up("--dry-run", "--image", "new:2", "--set-image")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn(b" new:2 etcd ", p.stdout)
+            # The variable is the default of a first start, not an order to change a node.
+            self.assertIn(b" old:1 etcd ", up("--dry-run", ETCDDUET_IMAGE="new:2").stdout)
+            p = up("--image", "new:2", "--set-image")
+            self.assertEqual(p.returncode, 1, p.stdout)
+            self.assertIn(b"Run `etcdduet down` first", p.stderr)
+            p = up("--image", "gone:3", "--set-image")
+            self.assertEqual(p.returncode, 1, p.stdout)
+            self.assertIn(b"not on this host", p.stderr)
+            self.assertEqual(state.read_text(), before)
 
     def test_existing_node_preview_does_not_save_a_less_restrictive_boot_policy(self):
         with tempfile.TemporaryDirectory() as tmp:

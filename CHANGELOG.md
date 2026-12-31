@@ -7,6 +7,20 @@ While the version is 0.x, any release may change commands, options or output.
 
 ## [Unreleased]
 
+- An interrupted `promote` no longer leaves a pair that reports HEALTHY and
+  refuses its lead at the next restart. `up` on the new lead completes the
+  generation record, `status` and `check` report the state, and `rejoin` waits
+  for it. If the new lead was not started yet, it needs a fencing record, and it
+  stays down while the old lead answers on either port. **Existing pairs**: if a
+  `promote` was ever interrupted, use the new version on both nodes and run
+  `status`. See
+  [A promotion that stopped half way](docs/recovery.md#a-promotion-that-stopped-half-way).
+- `up --image NEW` on an existing node is refused. Before, it reported success and
+  kept the old image. `down` and `up --image NEW --set-image` change it. See
+  [Change the etcd image](docs/operations.md#change-the-etcd-image).
+- New scenarios e26 and e27: a promotion stopped at three points, and a new image
+  on both nodes.
+
 - Add `expand`: a running pair becomes three voting members when a third
   machine exists, without a new cluster. It checks before every step, adds
   the third machine as a learner (`up --role third`), lets both learners vote

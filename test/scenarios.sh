@@ -7,7 +7,7 @@
 set -u
 cd "$(dirname "$0")/.." || exit 1
 # Check the whole selection before creating a sandbox or contacting the runtime.
-scenarios=(e01 e02 e03 e04 e05 e06 e07 e08 e09 e10 e11 e12 e14 e15 e16 e19 e20 e21 e22 e23 e24 e25)
+scenarios=(e01 e02 e03 e04 e05 e06 e07 e08 e09 e10 e11 e12 e14 e15 e16 e19 e20 e21 e22 e23 e24 e25 e26 e27)
 [ "$#" -gt 0 ] || set -- "${scenarios[@]}"
 for requested in "$@"; do
   found=0
@@ -1247,6 +1247,103 @@ print("median %.0f ms, %.0f to %.0f ms, %d runs" % (statistics.median(x), x[0], 
   expect a 0 "IDENTICAL" verify --wait 20
   expect c 0 "IDENTICAL" verify --wait 20
   rm -f "$WORK/secret" "$WORK/secret-c"
+}
+
+# promoted_until POINT: A is lost, and `promote` on B ends at this point as if it had been killed
+promoted_until() {
+  local code
+  fresh || return 1
+  q a put order/1 both >/dev/null; same_index 10
+  $CT network disconnect "$RIG-link" "$RIG-b"
+  q a put order/2 only-on-a >/dev/null
+  $CT kill -s KILL "$RIG-a" >/dev/null
+  $CT network connect --ip "$IP_B" "$RIG-link" "$RIG-b" >/dev/null 2>&1
+  code=$(Eb promote --plan | sed -n 's/^Confirmation code: //p')
+  stopped b "$1" promote --confirm "$code" --peer-fenced "test-$RIG" --accept-data-loss
+}
+# restarted: B, the new lead, restarts next to its follow, and the history of the old directory is still there
+restarted() {
+  expect a 0 "REJOINED" rejoin --yes
+  Eb down >/dev/null; expect b 0 "node up as lead" up
+  for _ in $(seq 60); do Ea status >/dev/null 2>&1 && break; sleep 0.5; done
+  expect a 0 "HEALTHY" status
+  expect b 0 '"healthy": true' check --json
+}
+
+e26() { echo "== e26 a promote that stops half way"
+  echo "  -- stopped before the new lead starts"
+  promoted_until promote-saved || return
+  [ "$(state b)" = running ] && bad "the container runs" || ok "B is stopped"
+  expect b 1 "stopped half way" promote --plan
+  expect b 1 "this node was to lead generation 2" status
+  expect b 1 "the peer cannot confirm the generation" up
+  # A is taken into service again.
+  expect a 0 "node up as lead" up --when-peer-unreachable start --peer-fenced "test-$RIG"
+  expect b 1 "the peer is a lead too" up
+  # Off the link its client port does not answer B any more. This host still reaches its peer port.
+  $CT network disconnect "$RIG-link" "$RIG-a"
+  if [ "$CT" = docker ]; then
+    expect b 1 "the old lead's peer port still answers" up
+    expect b 1 "the old lead's peer port still answers" up --when-peer-unreachable start --peer-fenced "test-$RIG"
+  else
+    # Rootless Podman 4.9.3 on the CI runner: after this step the published peer port of A resets every
+    # connection, while its client port still answers. A reset is not an outage, so B must stay down too.
+    expect b 1 "the peer cannot confirm the generation" up
+    expect b 1 "cannot validate the peer port" up --when-peer-unreachable start --peer-fenced "test-$RIG"
+  fi
+  [ "$(state b)" = running ] && bad "both nodes accept writes" || ok "B is still stopped"
+  $CT kill -s KILL "$RIG-a" >/dev/null
+  expect b 0 "It is complete now: generation 2" up --when-peer-unreachable start --peer-fenced "test-$RIG"
+  restarted; expect a 0 "gen-1: 1 keys" salvage --dir gen-1
+
+  echo "  -- stopped after the new lead started, before its generation record"
+  promoted_until promote-started || return
+  [ "$(role b)" = lead ] && ok "B leads" || bad "role of B: $(role b)"
+  expect b 1 "STOPPED HALF WAY" status
+  expect a 1 "Run \`etcdduet up\` on $IP_B first" rejoin --yes
+  expect b 0 "It is complete now: generation 2" up
+  restarted; expect a 0 "gen-1: 1 keys" salvage --dir gen-1
+
+  echo "  -- stopped after the record"
+  promoted_until promote-written || return
+  expect b 0 "is already running" up
+  grep -q promoting "$WORK/conf-b/state.json" && bad "the note about the promotion is left" || ok "no note is left"
+  restarted; expect a 0 "gen-1: 1 keys" salvage --dir gen-1
+
+  echo "  -- stopped by a version that did not save what it was doing"
+  promoted_until promote-started || return
+  python3 - "$WORK/conf-b/state.json" <<'EOF'
+import json, sys
+st = json.load(open(sys.argv[1]))
+del st["promoting"]
+json.dump(st, open(sys.argv[1], "w"))
+EOF
+  expect b 0 "It is complete now: generation 2" up
+  restarted; expect a 1 "give --since REVISION" salvage --dir gen-1
+}
+
+# The second image is another tag of the same one, or a real older version in ETCDDUET_TEST_OLD_IMAGE.
+e27() { echo "== e27 change the image of a pair"
+  local old=${ETCDDUET_TEST_OLD_IMAGE:-} new=$IMG n
+  [ -n "$old" ] || old=$(sandbox_image) || { bad "tag a second image"; return 1; }
+  used() { $CT inspect -f '{{.Config.Image}}' "$RIG-$1"; }
+  ETCDDUET_IMAGE=$old fresh || return
+  q a put order/1 before >/dev/null
+  echo "  the pair starts with $old, etcd $(q a version | sed -n 's/^etcdctl version: //p')"
+  expect b 1 "this node uses the image $old" up --image "$new"
+  expect b 1 "is not on this host" up --image "localhost/$RIG:missing" --set-image
+  expect b 1 "Run \`etcdduet down\` first" up --image "$new" --set-image
+  [ "$(used b)" = "$old" ] && ok "B still runs its image" || bad "B runs $(used b)"
+  for n in b a; do
+    "E$n" down >/dev/null
+    expect $n 1 "To change it" up --image "$new"
+    expect $n 0 "node up as" up --image "$new" --set-image --wait-peer 20
+    [ "$(used $n)" = "$new" ] && ok "$n runs $new, etcd $(q $n version | sed -n 's/^etcdctl version: //p')" || bad "$n runs $(used $n)"
+    wait_healthy && ok "the pair is healthy after $n" || bad "status after $n"
+  done
+  expect a 0 "IDENTICAL" verify --hash --wait 20
+  Ea down >/dev/null; expect a 0 "node up as lead" up
+  [ "$(used a)" = "$new" ] && ok "a later plain \`up\` keeps the new image" || bad "a runs $(used a)"
 }
 
 T_START=$(ms)

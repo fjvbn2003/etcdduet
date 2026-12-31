@@ -97,6 +97,38 @@ On the old lead, review `etcdduet rejoin` before `etcdduet rejoin --yes`.
 Keep the old generation and inspect `etcdduet salvage` before disposing of
 any data. Verify the new cluster has one voting lead and one learner.
 
+### A promotion that stopped half way
+
+`promote` can be interrupted by Ctrl-C, a lost SSH session or a crash. Once
+the copy is restored, `status` on the new lead shows `STOPPED HALF WAY`.
+While the generation record still names the old lead, `check` reports
+`leader_mismatch` and the old lead refuses to `rejoin`.
+
+- If the container of the new lead runs, run `etcdduet up` there. It writes
+  the record and says `It is complete now`.
+- If it is stopped, keep the old lead fenced and run `etcdduet up
+  --when-peer-unreachable start --peer-fenced RECORD`. Nothing is restored a
+  second time. A plain `up` is refused, and so is this one while the old lead
+  answers on its client or peer port.
+- A killed command or a lost session can leave `.member-start` behind, and the
+  next start is refused. [Upgrade direct
+  containers](operations.md#upgrade-direct-containers) says when it may be
+  removed.
+
+Then run `etcdduet rejoin --yes` on the old lead.
+
+To give the promotion up, start the old lead again while the new one is
+stopped, and run `etcdduet rejoin --yes` on the node that was to lead. Its
+restored directory is kept.
+
+An earlier version left such a pair without a warning, and the lead was
+refused at its next restart. Use the new version on both nodes and run
+`etcdduet up` on the lead while it runs, then `status` on the follow. If the
+lead is down and refused already, run `down` on the follow, start the lead with
+`--when-peer-unreachable start --peer-fenced RECORD`, and run `rejoin --yes` on
+the follow. The revision of that promotion is not known afterwards, so
+`salvage` asks for `--since` there.
+
 ### What only an old directory holds
 
 `status` lists the old directories of a node. Run `salvage --dir DIRECTORY`

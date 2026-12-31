@@ -138,6 +138,25 @@ Quadlet uses its own pre-start check. For a managed pair use the
 [user service procedure](recovery.md#podman-user-services).
 [See measured outcomes](../test/results/startup.md).
 
+## Change the etcd image
+
+`up` keeps the image that the node was set up with. It refuses another
+`--image` unless `--set-image` is given, the image is on the host and the
+container is removed.
+`ETCDDUET_IMAGE` is only the default of the first `up`.
+
+1. Pull or `load` the image on both hosts. Check the pair with `status` and
+   `verify --hash --wait 60`. Make a backup.
+2. On the follow run `down`, then `up --image NEW --set-image`. Wait for
+   `status` and `verify --hash --wait 60` to pass.
+3. Repeat on the lead. It takes no writes while it restarts.
+
+For a Quadlet node stop the unit, run the two commands, run `down` again,
+write the unit with `quadlet` and start it.
+
+Scenario [e27](scenarios.md#e27) covers these steps. Going back to an older
+etcd was not tried. The Quadlet steps were not run.
+
 ## An interrupted manual switch
 
 Use `switch` on the intended lead with both nodes available. It verifies the

@@ -405,6 +405,20 @@ class EtcdPromotion(unittest.TestCase):
         self.node.stop.assert_not_called()
         self.node.save.assert_not_called()
 
+    def test_the_note_is_saved_before_the_configuration_of_the_new_lead(self):
+        self.args.from_db = True
+        self.identity.return_value = ["a" * 64, "exited", "2026-07-23", "false", "no"]
+        self.node.new_dir.return_value = "gen-3"
+
+        def save():
+            self.assertEqual((self.st["role"], self.st["promoting"]["cluster"]), ("lead", "cafe"))
+            self.node.write_config.assert_not_called()
+            raise SystemExit(1)
+        self.node.save.side_effect = save
+        with self.assertRaises(SystemExit):
+            self.command(self.args)
+        self.node.save.assert_called_once()
+
     def test_peer_reappears_after_snapshot_before_shutdown(self):
         self.probe.side_effect = [self.missing, self.missing, (self.local, "")]
         self.refuse()
@@ -541,6 +555,96 @@ class QuadletIdentity(unittest.TestCase):
         self.node.run.return_value.stdout = ("|".join(self.process[:3]) + "\n").encode()
         with self.assertRaises(SystemExit):
             p(self.node)
+
+
+class StoppedPromotion(unittest.TestCase):
+    """The new cluster is complete before its generation record is. An interruption in between must not stay hidden."""
+
+    def setUp(self):
+        self.node = mock.Mock(st={"role": "lead", "gen": 2, "peer": "a", "cluster_id": "old",
+                                  "promoting": {"cluster": "old", "revision": 42, "bumped": 1000000}})
+        self.node.member.return_value = "b"
+        self.record = {"gen": 1, "lead": "a"}
+        self.lead = {"role": "lead", "cluster_id": "new", "member_id": 1}
+        self.put = mock.Mock()
+        self.written = 7        # the revision of the record: up to 42 it came with the restored copy
+        self.names = [{"id": 1, "name": "b"}]
+        patch = mock.patch.dict(tool["finish_if_stopped"].__globals__, put_gen=self.put, members=lambda *a: self.names,
+                                record_revision=lambda _: self.written, gen_record=lambda *a, **kw: dict(self.record))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_up_completes_the_record_once(self):
+        self.assertIn("generation 2", tool["finish_if_stopped"](self.node, self.lead))
+        self.put.assert_called_once_with(self.node, "local", 2, "b", "promote", {
+            "from_revision": 42, "bumped": 1000000, "forks": [{"cluster": "old", "gen": 2, "revision": 42}]})
+        self.assertEqual((self.node.st["cluster_id"], "promoting" in self.node.st), ("new", False))
+        self.record = {"gen": 2, "lead": "b"}
+        self.assertIsNone(tool["finish_if_stopped"](self.node, self.lead))
+        self.put.assert_called_once()
+
+    def test_a_note_of_an_earlier_version_is_not_needed_and_the_revision_is_not_invented(self):
+        del self.node.st["promoting"]
+        self.assertTrue(tool["finish_if_stopped"](self.node, self.lead))
+        self.put.assert_called_once_with(self.node, "local", 2, "b", "promote", {})
+
+    def test_only_a_lead_whose_own_settings_say_so_takes_the_record(self):
+        for st, role in (({"role": "follow"}, "lead"), ({"promoting": None, "gen": 1}, "lead"), ({}, "voter"), ({}, "follow")):
+            with self.subTest(st=st, role=role):
+                self.node.st = dict(self.node.st, role="lead", gen=2, promoting={"cluster": "old", "revision": 42, "bumped": 0}, **{})
+                self.node.st.update(st)
+                self.assertIsNone(tool["finish_if_stopped"](self.node, dict(self.lead, role=role)))
+        self.put.assert_not_called()
+
+    def test_the_old_lead_does_not_join_before_the_record_is_complete(self):
+        join = tool["refuse_unrecorded"]
+        self.node.st["peer"], self.node.member.return_value = "b", "a"
+        with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as stop:
+            join(self.node, self.lead, self.record)
+        self.assertEqual(stop.exception.code, 1)
+        self.assertIn("Run `etcdduet up` on b first", err.getvalue())
+        join(self.node, self.lead, {"gen": 2, "lead": "b"})
+
+    def test_another_name_for_the_peer_is_not_a_stopped_promotion(self):
+        self.node.st["peer"], self.node.member.return_value = "node-a.example", "b"
+        self.names = [{"id": 1, "name": "a"}, {"id": 2, "name": "b"}]
+        tool["refuse_unrecorded"](self.node, self.lead, {"gen": 1, "lead": "a"})
+        self.assertTrue(tool["unrecorded_lead"](self.node, "peer", self.lead, {"gen": 1, "lead": "b"}))
+        # Any of three voting members can lead. The record keeps the first one.
+        self.assertFalse(tool["unrecorded_lead"](self.node, "peer", self.lead, {"gen": 3, "lead": "b", "members": ["a", "b", "c"]}))
+
+    def test_a_left_over_note_never_overwrites_a_later_record(self):
+        self.written = 1000005
+        for record in ({"gen": 2, "lead": "b"}, {"gen": 3, "lead": "b", "members": ["a", "b", "c"]}, {"gen": 3, "lead": "a"}):
+            with self.subTest(record=record):
+                self.node.st.update(promoting={"cluster": "old", "revision": 42, "bumped": 0})
+                self.record = record
+                self.assertIsNone(tool["finish_if_stopped"](self.node, self.lead))
+                self.assertNotIn("promoting", self.node.st)
+        self.put.assert_not_called()
+
+    def guard(self, cid, peer=None, record=None):
+        def facts(*a, **kw):
+            if peer is None:
+                raise tool["EtcdError"]("peer", "context deadline exceeded")
+            return peer
+        self.node.st["initialised"] = True
+        with mock.patch.dict(tool["guard"].__globals__, facts=facts, peer_port_probe=lambda *a, **kw: cid,
+                             gen_record=lambda *a, **kw: record, expansion=lambda *a: {"other": "c"}):
+            return tool["guard"](self.node)[0]
+
+    def test_the_old_lead_on_its_peer_port_never_lets_the_new_one_start(self):
+        self.assertFalse(self.guard("old"))
+        # After the new cluster was seen, the same answer means that the peer follows it.
+        self.node.st["cluster_id"] = "new"
+        self.assertTrue(self.guard("new"))
+        self.assertFalse(self.guard("old"))
+
+    def test_an_expansion_of_the_old_cluster_does_not_make_it_a_voter(self):
+        self.node.st["expand"] = {"other": "c"}
+        old = {"role": "lead", "learner": False, "cluster_id": "old", "member_id": 1}
+        self.assertFalse(self.guard("old", old, {"gen": 1, "lead": "a"}))
+        self.assertEqual(self.node.st["role"], "lead")
 
 
 if __name__ == "__main__":

@@ -563,9 +563,9 @@ def both(fn, node, *rest, **kw):
     return tuple(ask_all(fn, node, ("local", "peer"), *rest, **kw))
 
 
-def get_key(node, where, key, timeout=5, via=None):
+def get_key(node, where, key, timeout=5, via=None, grace=20):
     """One key, read from this member's own copy (serializable: a learner answers it too). None if absent."""
-    j = node.ctl(where, "get", "--consistency=s", "--", key, timeout=timeout, via=via)
+    j = node.ctl(where, "get", "--consistency=s", "--", key, timeout=timeout, via=via, grace=grace)
     try:
         if not isinstance(j, dict) or not isinstance(j.get("header"), dict):
             raise ValueError
@@ -580,8 +580,8 @@ def get_key(node, where, key, timeout=5, via=None):
         raise InvalidReply(where, "malformed response for a control key")
 
 
-def gen_record(node, where, timeout=5, via=None):
-    v = get_key(node, where, KEY_GEN, timeout, via)
+def gen_record(node, where, timeout=5, via=None, grace=20):
+    v = get_key(node, where, KEY_GEN, timeout, via, grace)
     if v is None:
         return {}
     try:
@@ -599,6 +599,71 @@ def put_gen(node, where, gen, lead, how, extra=None, via=None):
     rec.update(extra or {})
     node.ctl(where, "put", "--", KEY_GEN, json.dumps(rec, sort_keys=True), via=via)
     return rec
+
+
+def unrecorded_lead(node, where, f, rec, listing=None):
+    """Does this lead's cluster still name another node as its lead? A `promote` that stopped before its last step leaves this."""
+    if f["role"] != "lead" or not rec.get("lead") or three_voters(rec):
+        return False                            # three voting members elect their leader; the record keeps the first one
+    if where == "local" or rec["lead"] == node.st["peer"]:
+        return where == "local" and rec["lead"] != node.member()
+    # --peer may be another name for the address the lead gives itself. Its own name is in the member list.
+    listing = members(node, where) if listing is None else listing
+    return rec["lead"] not in [m["name"] for m in listing if m["id"] == f["member_id"]]
+
+
+def new_lead_unseen(st):
+    """Did `promote` stop before this node saw its new cluster? The saved cluster ID is then the one of the old lead."""
+    return bool(st.get("promoting")) and st["promoting"]["cluster"] == st.get("cluster_id")
+
+
+def record_revision(node):
+    """The revision at which this cluster's generation record was written, 0 if there is none."""
+    j = node.ctl("local", "get", "--consistency=s", "--", KEY_GEN)
+    try:
+        return int(j["kvs"][0]["mod_revision"])
+    except (KeyError, IndexError, TypeError, ValueError):
+        return 0
+
+
+def finish_promotion(node, f, rec):
+    """The last step of `promote`: write the new generation into the new cluster, whose record `rec` is still the old one."""
+    st = node.st
+    st["cluster_id"] = f["cluster_id"]          # first: once the record is there, a follow can join and `guard` compares this
+    node.save()
+    forks, extra, done = forks_of(rec), {}, st.get("promoting")
+    if done:                    # missing when an earlier version of this tool was interrupted
+        forks.append({"cluster": done["cluster"], "gen": st["gen"], "revision": done["revision"]})
+        extra = {"from_revision": done["revision"], "bumped": done["bumped"]}
+    put_gen(node, "local", st["gen"], node.member(), "promote", dict(extra, **({"forks": forks} if forks else {})))
+    stop_point("promote-written")
+    st.pop("promoting", None)
+    node.save()
+
+
+def finish_if_stopped(node, f):
+    """Complete a promotion that this node's own settings confirm. Returns the line to print, or None."""
+    st = node.st
+    if f["role"] != "lead" or st.get("role") != "lead":
+        return None
+    rec, done = gen_record(node, "local"), st.get("promoting")
+    if done and record_revision(node) > done["revision"]:
+        # A record from after the restored revision was written in the new cluster, by this promotion or by a later
+        # `switch` or `expand`. Only the note is left over, and writing again would undo those.
+        st["cluster_id"] = f["cluster_id"]
+        del st["promoting"]
+        node.save()
+        return None
+    if not done and not (unrecorded_lead(node, "local", f, rec) and st["gen"] > rec["gen"]):
+        return None
+    finish_promotion(node, f, rec)
+    return "the promotion of this node had stopped half way. It is complete now: generation %d, cluster %s" % (st["gen"], f["cluster_id"])
+
+
+def refuse_unrecorded(node, peer, rec, roster=None):
+    if unrecorded_lead(node, "peer", peer, rec, roster):
+        die("the promotion of %s stopped half way: its generation record still names %s as the lead.\n"
+            "  Run `etcdduet up` on %s first. It completes the record." % (node.st["peer"], rec["lead"], node.st["peer"]), 1)
 
 
 def forks_of(rec):
@@ -909,7 +974,7 @@ def setup(args):
             write_private(os.path.join(node.mnt, n), b["tls"][n])
         write_private(os.path.join(node.conf, "root.pw"), b["root_password"] + "\n")
     node.st = {"version": 1, "name": node.name, "role": args.role, "advertise": args.advertise, "peer": args.peer,
-               "client_port": args.client_port, "peer_port": args.peer_port, "image": args.image, "data": args.data or "etcdduet-data",
+               "client_port": args.client_port, "peer_port": args.peer_port, "image": args.image or os.environ.get("ETCDDUET_IMAGE", DEFAULT_IMAGE), "data": args.data or "etcdduet-data",
                "network": args.network or [], "peer_probe": args.peer_probe or "",
                "publish": args.publish or ["127.0.0.1:%d:%d" % (args.client_port, CPORT),
                                            "127.0.0.1:%d:%d" % (args.peer_port, PPORT)],
@@ -1020,7 +1085,7 @@ def wait_serving(node, wait):
 
 
 def stop_point(name):
-    """For the tests: end here as a killed process would, without any cleanup. Scenario e24 names each point once."""
+    """For the tests: end here as a killed process would, without any cleanup. Scenarios e24 and e26 name each point once."""
     if os.environ.get("ETCDDUET_TEST_STOP_AT") == name:
         sys.stderr.write("etcdduet: stopped at %s for a test\n" % name)
         sys.stderr.flush()
@@ -1070,6 +1135,7 @@ def join_as_learner(node, wait, how):
         die("the peer's cluster was not created by etcdduet (key %s is missing)" % KEY_GEN, 1)
     my_url = url(st["advertise"], st["peer_port"])
     roster = members(node, "peer")
+    refuse_unrecorded(node, peer, rec, roster)
     if st["role"] != "third" and expansion(node, "peer", peer["cluster_id"]):
         die("an expansion to three members is under way. Take it back first with `etcdduet expand --rollback` on %s." % st["peer"], 1)
     if st["role"] != "third" and had_two_learners(node, "peer", peer["cluster_id"]):
@@ -1096,6 +1162,7 @@ def join_as_learner(node, wait, how):
     d = node.new_dir(gen)
     node.write_config(d, [st["peer"]] + others + [node.member()], gen)
     st.update(gen=gen, dir=d, dirs=st["dirs"] + [d], initialised=True, role="third" if others else "follow", cluster_id=peer["cluster_id"])
+    st.pop("promoting", None)
     node.save()
     stop_point("join-recorded")
     t0 = time.monotonic()
@@ -1133,9 +1200,20 @@ def cmd_up(args):
         die("only use --peer-fenced with --when-peer-unreachable start", 1)
     if first and not args.dry_run and probe.container():
         die("a container named %s already exists. Inspect it before initializing this node" % probe.name, 1)
+    if args.set_image and (first or not args.image):
+        die("--set-image needs --image NEW and a node that is set up already", 1)
     node = setup(args) if first else probe
     st = node.st
     if not first:
+        if args.image and args.image != st["image"]:
+            if not args.set_image:
+                die("this node uses the image %s. To change it: `etcdduet down`, then `up --image %s --set-image`.\n"
+                    "  Change the follow first and check the pair, then the lead." % (st["image"], args.image), 1)
+            if not args.dry_run and node.run("image", "inspect", args.image).returncode:
+                die("the image %s is not on this host. Pull or `load` it first. Nothing changed." % args.image, 1)
+            if not args.dry_run and recovery_process(node):
+                die("container %s still exists with the image %s. Run `etcdduet down` first." % (node.name, st["image"]), 1)
+            st["image"] = args.image            # saved below, once the guard lets this node start
         if args.publish is not None and args.publish != st.get("publish"):
             die("options differ from saved port mappings. Inspect state.json and review the maintenance procedure", 1)
         if args.host_user and st.get("host_user") != "%d:%d" % (os.geteuid(), os.getegid()):
@@ -1157,6 +1235,12 @@ def cmd_up(args):
     if node.running():
         me, why_me = try_facts(node, "local")
         say("container %s is already running%s" % (node.name, ": " + describe(me) if me else " but etcd does not answer (%s)" % why_me))
+        try:
+            finished = me and finish_if_stopped(node, me)
+        except EtcdError as e:
+            die("cannot read or write the generation record (%s). Run `etcdduet up` again." % e, 1)
+        if finished:
+            say(finished)
         return 0 if me else 1
     if first and st["role"] == "lead":
         init_lead(node, args)
@@ -1185,10 +1269,20 @@ def cmd_up(args):
     say("guard: " + reason)
     if not ok:
         return 1
+    if args.set_image:
+        node.save()
+    if new_lead_unseen(st):                     # `promote` may have stopped between its note and this file
+        node.write_config(st["dir"], [node.member()], st["gen"], token=st["promoting"].get("token"))
     node.start()
     if st["role"] == "lead" and not st.get("expand"):
         f = wait_member(node, args.start_timeout, "lead")
         say("node up as lead in %.0f ms (%s)" % ((time.monotonic() - t0) * 1000, describe(f)))
+        try:
+            finished = finish_if_stopped(node, f)
+        except EtcdError as e:
+            die("cannot read or write the generation record (%s). Run `etcdduet up` again." % e, 1)
+        if finished:
+            say(finished)
         return 0
     f, el, _ = wait_serving(node, args.wait)
     if f and st["role"] != "follow":            # the third machine, a voter, or a lead that an `expand` may have made one
@@ -1321,6 +1415,9 @@ def guard(node, wait_peer=0, fence=None):
         node.save()
         return True, "this cluster has more than one voting member now: alone this node accepts no write, so it may start"
     if peer is None:
+        if cid and cid == st.get("cluster_id") and new_lead_unseen(st):
+            return False, ("this node's promotion stopped half way, and the old lead's peer port still answers (cluster %s). Not starting: "
+                           "both would accept writes. Fence the old lead, or give the promotion up with `etcdduet rejoin` here" % cid)
         if cid and cid == st.get("cluster_id"):
             return True, ("the peer's etcd serves no client yet (%s), but its peer port answers and it is in this node's "
                           "cluster %s: it was not promoted. This node may start as %s" % (rec, cid, st["role"]))
@@ -1366,6 +1463,8 @@ def votes_with_others(node, peer, rec):
     the rule for a single voting member does not keep it down.
     """
     st = node.st
+    if new_lead_unseen(st):
+        return False                            # its data directory is a new cluster with one voting member
     if peer:
         if peer["cluster_id"] != st.get("cluster_id") or peer["learner"]:
             return False
@@ -1569,12 +1668,15 @@ def cmd_check(args):
                 faults.append("lag_exceeded")
             if lag and follow_stalled(node, "peer" if me is lead else "local", follow["applied"], args.timeout):
                 faults.append("replication_stalled")
+            side = "local" if me is lead else "peer"
             try:
-                side = "local" if me is lead else "peer"
                 members_now = node.ctl(side, "member", "list", via=node.name, timeout=args.timeout, grace=1)
                 got = {(int(m["ID"]), bool(m.get("isLearner"))) for m in members_now["members"]}
                 if got != {(lead["member_id"], False), (follow["member_id"], True)}:
                     faults.append("membership_mismatch")
+                names = [{"id": int(m["ID"]), "name": m.get("name")} for m in members_now["members"]]
+                if unrecorded_lead(node, side, lead, gen_record(node, side, args.timeout, node.name, 1), names):
+                    faults.append("leader_mismatch")
             except (EtcdError, OSError, ValueError, TypeError, KeyError, AttributeError):
                 faults.append("membership_unavailable")
     return check_result(args, nodes, faults, **metrics)
@@ -1676,6 +1778,18 @@ def cmd_status(args):
     row("peer", describe(peer, rec_peer) if peer else "UNREACHABLE (%s)" % why_peer, bool(peer))
     if me:
         out["generation"] = rec_me.get("gen")
+    for where, f, rec, name in (("local", me, rec_me, "this node"), ("peer", peer, rec_peer, st["peer"])):
+        # With two voters it is a `switch` that stopped, and the row below says what to do.
+        try:
+            stopped = f and "voter" not in [x["role"] for x in (me, peer) if x] and unrecorded_lead(node, where, f, rec)
+        except EtcdError:
+            stopped = False                     # the rows below report a member that stopped answering
+        if stopped:
+            row("promotion", "STOPPED HALF WAY: %s leads, but the generation record names %s. Run `etcdduet up` on %s"
+                % (name, rec["lead"], name), False)
+    if not me and st.get("promoting"):
+        row("promotion", "STOPPED HALF WAY: this node was to lead generation %d. Keep the old lead fenced and run `etcdduet up "
+                         "--when-peer-unreachable start --peer-fenced RECORD`" % st["gen"], False)
     lead_w = follow_w = None
     if me and peer:
         if me["member_id"] == peer["member_id"] and me["cluster_id"] == peer["cluster_id"]:
@@ -2474,6 +2588,9 @@ def cmd_promote(args):
     node = Node(args)
     st = node.st
     refuse_expanded(node, "promote")
+    if st.get("promoting"):
+        die("a promotion of this node stopped half way. `etcdduet up` completes it. If its container is stopped and the peer is\n"
+            "  still fenced: `etcdduet up --when-peer-unreachable start --peer-fenced RECORD`.", 1)
     require_peer_down(node)
     if st.get("expand") and st.get("other"):
         third = try_facts(node, "other", 3)[0]
@@ -2545,9 +2662,12 @@ def cmd_promote(args):
         die("the original learner is no longer safely stopped. No new cluster started.", 1)
     node.check_launch(stopped)
     old = st["dir"]
-    st.update(gen=gen, dir=d, dirs=st["dirs"] + [d], role="lead", had_follower=True)
-    node.write_config(d, [node.member()], gen, token=token)
+    st.update(gen=gen, dir=d, dirs=st["dirs"] + [d], role="lead", had_follower=True,
+              promoting={"cluster": st["cluster_id"], "revision": info["revision"], "bumped": args.bump_revision, "token": token})
+    # First the note. With the new configuration and the old settings `up` would start a lead under the rule for a learner.
     node.save()
+    stop_point("promote-saved")
+    node.write_config(d, [node.member()], gen, token=token)
     # Never start a replacement that appeared under this name during restore.
     argv = ["start", stopped[0]] if stopped else node.run_cmd()[1:]
     with node.launch():
@@ -2556,15 +2676,12 @@ def cmd_promote(args):
     if launched.returncode:
         die("could not start the prepared lead. Keep clients isolated and check the runtime and generation.", 1)
     f = wait_member(node, args.start_timeout, "lead")
+    stop_point("promote-started")
     try:
-        forks = forks_of(gen_record(node, "local"))
+        rec = gen_record(node, "local")
     except EtcdError:
-        forks = []              # never stop a recovery for this; `salvage` asks for --since where the history is missing
-    forks.append({"cluster": st["cluster_id"], "gen": gen, "revision": info.get("revision")})
-    put_gen(node, "local", gen, node.member(), "promote",
-            {"from_revision": info.get("revision"), "bumped": args.bump_revision, "forks": forks})
-    st["cluster_id"] = f["cluster_id"]
-    node.save()
+        rec = {}                # never stop a recovery for this; `salvage` asks for --since where the history is missing
+    finish_promotion(node, f, rec)
     say("PROMOTED in %.0f ms: this node leads generation %d, a new cluster %s, built from its %s"
         % ((time.monotonic() - t0) * 1000, gen, f["cluster_id"], how))
     say("%d keys as of revision %d; the revision is now %d. The copy this node had as a learner is kept in %s."
@@ -2587,6 +2704,7 @@ def cmd_rejoin(args):
     if peer["role"] != "lead":
         die("the peer is not a lead (it answers as %s). See `etcdduet status`" % peer["role"], 1)
     rec = gen_record(node, "peer")
+    refuse_unrecorded(node, peer, rec)
     me = try_facts(node, "local")[0] if node.running() else None
     if me and me["role"] == "follow" and me["cluster_id"] == peer["cluster_id"] and not args.fresh:
         say("this node already follows the peer; nothing to do (--fresh throws its copy away and fetches a new one)")
@@ -3529,7 +3647,8 @@ def main():
     p.add_argument("--host-user", action="store_true",
                    help="first start only, rootful Docker with a host directory: run as this user's UID and GID")
     p.add_argument("--data", help="first start only: named volume or absolute host directory for the data (default: etcdduet-data)")
-    p.add_argument("--image", default=image)
+    p.add_argument("--image", help="etcd image (default: $ETCDDUET_IMAGE, else %s). Later only with --set-image" % DEFAULT_IMAGE)
+    p.add_argument("--set-image", action="store_true", help="use --image from now on. Run `down` first")
     p.add_argument("--client-port", type=int, default=CPORT, help="port of both nodes for clients (default 2379)")
     p.add_argument("--peer-port", type=int, default=PPORT, help="port of both nodes for each other (default 2380)")
     p.add_argument("--network", action="append", help="container network, repeatable")
