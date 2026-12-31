@@ -646,7 +646,9 @@ def promotion_record(node, f):
         if type(revision) is not int or not f["revision"] <= revision < 2 ** 63:
             raise ValueError
         rows, more = range_records(reply, KEY_GEN.encode(), revision, f, 1)
-        if more or not rows or rows[0][0] != KEY_GEN.encode():
+        if not rows and not more:
+            return {}, 0            # to etcd the modification revision of a missing key is 0
+        if more or rows[0][0] != KEY_GEN.encode():
             raise ValueError
         value, mod = rows[0][1][:2]
         return parse_generation(value.decode("utf-8"), "local"), mod
@@ -698,8 +700,14 @@ def finish_promotion(node, f, *, resume):
         node.save()
         return False
     if done:
-        if rec["gen"] != st["gen"] - 1 or rec["lead"] != st["peer"]:
-            raise InvalidReply("local", "unexpected generation in the restored copy. Keep the old lead fenced.")
+        # The operator approved this copy and its lead runs already, so stopping here would leave no way to finish.
+        # state.json can be behind the record (`--from-db` cannot compare them), and --peer can be another name of the old lead.
+        if not rec:
+            say("NOTE: the restored copy has no generation record. The history of earlier promotions is lost: for their directories `salvage` will ask for --since.")
+        elif rec["gen"] != st["gen"] - 1 or rec["lead"] != st["peer"]:
+            say("NOTE: the restored copy names %s as the lead of generation %d. This node expected %s and generation %d. Compare this with the incident log."
+                % (rec["lead"], rec["gen"], st["peer"], st["gen"] - 1))
+        st["gen"] = max(st["gen"], rec.get("gen", 0) + 1)
     elif not (unrecorded_lead(node, "local", f, rec) and st["gen"] > rec["gen"]):
         return False
     write_promotion(node, f, rec, expected=(f, written))
@@ -2744,7 +2752,7 @@ def cmd_promote(args):
     stop_point("promote-started")
     finish_promotion(node, f, resume=False)
     say("PROMOTED in %.0f ms: this node leads generation %d, a new cluster %s, built from its %s"
-        % ((time.monotonic() - t0) * 1000, gen, f["cluster_id"], how))
+        % ((time.monotonic() - t0) * 1000, st["gen"], f["cluster_id"], how))
     say("%d keys as of revision %d; the revision is now %d. The copy this node had as a learner is kept in %s."
         % (info.get("totalKey", 0), info.get("revision", 0), facts(node, "local")["revision"], old))
     say("Keep the previous lead fenced. Its data can still form another writable cluster.")

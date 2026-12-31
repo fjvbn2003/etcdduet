@@ -1330,6 +1330,23 @@ json.dump(st, open(sys.argv[1], "w"))
 EOF
   expect b 0 "It is complete now: generation 2" up
   restarted; expect a 1 "give --since REVISION" salvage --dir gen-1
+
+  echo "  -- promoted from a stopped database with a record that this node did not expect"
+  local out rc
+  fresh || return
+  Ea ctl put -- "$K_GEN" "{\"gen\": 3, \"lead\": \"$IP_A\"}" >/dev/null; same_index 10
+  $CT kill -s KILL "$RIG-a" >/dev/null; Eb down >/dev/null
+  out=$(recover_node Eb a --from-db 2>&1); rc=$?
+  case "$rc $out" in "0 "*"NOTE: the restored copy names $IP_A as the lead of generation 3"*"this node leads generation 4"*) ok "the promotion ends, says what the copy held and goes past it";; *) bad "promote --from-db: exit $rc"; echo "$out" | ind; return;; esac
+  restarted
+
+  echo "  -- the record was changed by something else"
+  promoted_until promote-started || return
+  Eb ctl put -- "$K_GEN" broken >/dev/null
+  expect b 1 "invalid generation record" up
+  Eb ctl del -- "$K_GEN" >/dev/null
+  expect b 0 "It is complete now: generation 2" up
+  restarted; expect a 0 "gen-1: 1 keys" salvage --dir gen-1
 }
 
 # The second image is another tag of the same one, or a real older version in ETCDDUET_TEST_OLD_IMAGE.

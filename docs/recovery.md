@@ -115,22 +115,27 @@ While the generation record still names the old lead, `check` reports
   containers](operations.md#upgrade-direct-containers) says when it may be
   removed.
 
-Keep clients away from the old lead. If `up` cannot confirm the cluster or
-the generation, leave the local note in place. A second operator may have
-finished a switch while you were disconnected. Compare the two `status`
-reports with the incident log. Confirm the lead, cluster ID and generation
-with that operator. Only then run `up` again on the confirmed lead.
+The new lead can be running and accept writes before the record is complete.
+Send no client to it until then, and keep the old lead fenced.
 
-Suppose B is about to record generation 2 and another operation records
-generation 3 first. B must leave generation 3 in place. Both `promote` and
-a subsequent `up` check the revision of the record before writing. Losing
-the reply does not cause an unconditional retry. When a later read finds
-a newer record, `up` clears only the local progress note. That alone cannot
-tell you whether it is safe to route writes.
+`promote` and `up` replace the generation record only if it has not changed
+since they read it. If something else wrote a later record, for example a
+`switch` by a second operator, they stop and that record stays. Compare
+`status` on both nodes with the incident log to find out which node leads.
+`up` can be repeated on that lead. It never writes over a later record. It
+only removes the note about the running promotion from `state.json`.
 
-If the restored copy cannot confirm the previous generation and lead,
-stop here, including after `--from-db`. Keep both copies and the logs.
-Check the identity of the copy you restored against the recovery approval.
+A copy restored with `--from-db` can hold a record that this node did not
+expect: `state.json` was one generation behind, the old lead goes by another
+name there, or the record is missing. The promotion is completed all the same,
+with the next generation, and a line that starts with `NOTE:` says what the
+copy held. Compare it with the approval of the recovery. Without a record the
+history of earlier promotions is lost too, and `salvage` asks for `--since`.
+
+If `up` reports `invalid generation record`, somebody else changed the
+record. Read it with `etcdduet ctl get -- __etcdduet__/gen` and keep a copy.
+Once you are sure that this node is to lead, remove it with `etcdduet ctl del
+-- __etcdduet__/gen` and run `etcdduet up` again.
 
 Once the new lead and its generation agree, run `etcdduet rejoin --yes`
 on the old lead.

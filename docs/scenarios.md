@@ -1262,6 +1262,11 @@ new lead must be able to restart next to its follow. `salvage` must still find
 the one write that only the old lead had. In the fourth pass it has to ask for
 `--since`.
 
+In a fifth pass the stopped database of B names A as the lead of generation 3,
+which B does not know. `promote --from-db` must say so and lead generation 4. In
+the last pass the record is not valid any more. `up` must refuse it, and must
+complete the promotion once the record is removed.
+
 <a id="e27"></a>
 
 ## e27: another etcd image

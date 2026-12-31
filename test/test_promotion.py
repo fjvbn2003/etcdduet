@@ -632,19 +632,42 @@ class GenerationAtRestart(unittest.TestCase):
         self.node.save.assert_not_called()
         self.assertIn("promoting", self.node.st)
 
-    def test_the_first_completion_requires_its_own_snapshot(self):
-        for reply in (dict(self.read, count=0, kvs=[]),
-                      dict(self.read, kvs=[dict(self.kv, mod_revision=43)]),
-                      dict(self.read, kvs=[dict(self.kv, value=self.enc(json.dumps(dict(gen=3, lead="a"))))]),
-                      dict(self.read, kvs=[dict(self.kv, value=self.enc(json.dumps(dict(gen=1, lead="elsewhere"))))])):
-            with self.subTest(reply=reply):
-                self.node.reset_mock()
-                self.node.ctl.return_value = reply
-                with self.assertRaises(tool["EtcdError"]):
-                    tool["finish_promotion"](self.node, self.lead, resume=False)
-                self.assertIn("promoting", self.node.st)
-                self.node.save.assert_not_called()
-                self.assertEqual([c.args[1] for c in self.node.ctl.call_args_list], ["get"])
+    def test_the_first_completion_refuses_a_record_written_after_the_restore(self):
+        self.node.ctl.return_value = dict(self.read, kvs=[dict(self.kv, mod_revision=43)])
+        with self.assertRaises(tool["EtcdError"]):
+            tool["finish_promotion"](self.node, self.lead, resume=False)
+        self.assertIn("promoting", self.node.st)
+        self.node.save.assert_not_called()
+        self.assertEqual([c.args[1] for c in self.node.ctl.call_args_list], ["get"])
+
+    def test_an_unexpected_record_in_the_approved_copy_is_reported_and_does_not_stop_the_recovery(self):
+        """The new lead runs already. Stopping here left a writable lead that no command could finish."""
+        rec = lambda **kw: dict(self.read, kvs=[dict(self.kv, value=self.enc(json.dumps(kw)))])
+        for name, reply, revision, gen, note in (
+            ("state.json is behind", rec(gen=3, lead="a"), 7, 4, "generation 3"),
+            ("the lead under its other name", rec(gen=1, lead="10.0.0.1"), 7, 2, "names 10.0.0.1"),
+            ("this node was the lead", rec(gen=1, lead="b"), 7, 2, "names b"),
+            ("no record", dict(self.read, count=0, kvs=[]), 0, 2, "no generation record"),
+        ):
+            for resume in (False, True):
+                with self.subTest(name, resume=resume):
+                    self.setUp()
+                    self.node.ctl.side_effect = [reply, dict(succeeded=True, header=dict(self.header, revision=44))]
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        self.assertTrue(tool["finish_promotion"](self.node, self.lead, resume=resume))
+                    self.assertIn(note, out.getvalue())
+                    self.assertNotIn("promoting", self.node.st)
+                    self.assertEqual(self.node.st["gen"], gen)
+                    compare, put, _ = self.node.ctl.call_args.kwargs["stdin"].decode().split("\n\n")
+                    self.assertEqual(compare, 'mod("%s") = "%d"' % (tool["KEY_GEN"], revision))
+                    self.assertEqual(json.loads(json.loads(put.split(" ", 2)[2]))["gen"], gen)
+
+    def test_a_lead_without_a_record_or_a_note_is_left_alone(self):
+        del self.node.st["promoting"]
+        self.node.ctl.return_value = dict(self.read, count=0, kvs=[])
+        self.assertIsNone(self.resume())
+        self.assertEqual([c.args[1] for c in self.node.ctl.call_args_list], ["get"])
 
     def test_no_unconditional_write_if_the_first_read_or_write_fails(self):
         failed = tool["EtcdError"]("local", "unavailable")

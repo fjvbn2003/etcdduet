@@ -11,7 +11,8 @@ While the version is 0.x, any release may change commands, options or output.
   refuses its lead at the next restart. `up` on the new lead completes the
   generation record, `status` and `check` report the state, and `rejoin` waits
   for it. If the new lead was not started yet, it needs a fencing record, and it
-  stays down while the old lead answers on either port. **Existing pairs**: if a
+  stays down while the old lead answers on either port. A record that changed in
+  the meantime is never overwritten. **Existing pairs**: if a
   `promote` was ever interrupted, use the new version on both nodes and run
   `status`. See
   [A promotion that stopped half way](docs/recovery.md#a-promotion-that-stopped-half-way).
