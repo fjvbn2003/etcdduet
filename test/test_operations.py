@@ -105,7 +105,8 @@ class CheckReplication(unittest.TestCase):
 
     def check(self, *follow, **options):
         lead = dict(cluster_id="c", member_id=1, role="lead", leader=1, term=3, raft_index=30, applied=30, errors=[])
-        reads = [dict(cluster_id="c", member_id=2, role="follow", leader=1, term=3, raft_index=n, applied=n, errors=[])
+        reads = [dict(options.get("db", {}), cluster_id="c", member_id=2, role="follow", learner=True, leader=1, term=3,
+                      raft_index=n, applied=n, errors=[])
                  if n else None for n in follow]
         self.polls = 0
 
@@ -122,7 +123,7 @@ class CheckReplication(unittest.TestCase):
         with mock.patch.dict(tool["cmd_check"].__globals__, {
             "Node": lambda *a, **kw: node, "check_endpoint": ask, "cert_end": lambda _: 1e11,
             "gen_record": lambda *a: {"gen": 2, "lead": options.get("record", "a" if options.get("on") == "lead" else "b")},
-        }), contextlib.redirect_stdout(out):
+        }), contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()) as self.stderr:
             rc = tool["cmd_check"](args)
         report = json.loads(out.getvalue())
         self.assertEqual(report["healthy"], rc == 0)
@@ -155,6 +156,72 @@ class CheckReplication(unittest.TestCase):
     def test_no_second_look_without_a_gap(self):
         self.assertEqual(self.check(30)["reasons"], [])
         self.assertEqual(self.polls, 1)
+
+
+    def test_a_follow_with_a_full_file_is_a_warning_beside_the_unchanged_report(self):
+        before = self.check(30)
+        self.assertEqual(self.stderr.getvalue(), "")
+        self.assertEqual(self.check(30, db=FULL), before)
+        self.assertIn("database file is 17.0 MB, 300.0 kB of it in use, quota 16.8 MB", self.stderr.getvalue())
+
+
+FULL = dict(db=17000000, db_in_use=300000, quota=16777216)
+
+
+class DatabaseQuota(unittest.TestCase):
+    """etcd refuses `defrag` on a learner, so a follow keeps a file that reached the quota."""
+
+    def full(self, options=None, lead=None, **facts):
+        node = mock.Mock(st={"etcd_options": options})
+        return tool["full_of_free_space"](node, dict(dict(FULL, learner=True), **facts), lead or {})
+
+    def test_only_a_follow_that_a_new_copy_would_help_is_reported(self):
+        self.assertTrue(self.full())
+        self.assertTrue(self.full(db=16100000))
+        for facts in (dict(db=15000000), dict(db_in_use=16000000), dict(learner=False), dict(quota=-1),
+                      dict(quota=2 * 1024 ** 3), dict(db_in_use=0)):
+            with self.subTest(facts=facts):
+                self.assertEqual(self.full(**facts), "")
+
+    def test_freed_pages_count_as_in_use_until_the_next_write(self):
+        # Seen with etcd 3.7.4 after `compact` and, on the lead, `defrag`, while no client wrote.
+        self.assertIn("139.3 kB of it in use", self.full(db=16785408, db_in_use=14274560, lead=dict(db_in_use=139264)))
+        self.assertEqual(self.full(db=16785408, db_in_use=14274560, lead=dict(db_in_use=14274560)), "")
+
+    def test_an_etcd_that_does_not_report_its_quota(self):
+        self.assertTrue(self.full({"quota-backend-bytes": 16777216}, quota=None))
+        self.assertTrue(self.full({"quota-backend-bytes": "16777216"}, quota=None))
+        self.assertEqual(self.full(None, quota=None), "")               # etcd's default is 2 GiB
+        self.assertTrue(self.full(None, quota=None, db=2 * 1024 ** 3))
+
+    def status(self, me, peer):
+        node = mock.Mock(st={"peer": "b", "role": "lead", "had_follower": True}, mnt="")
+        node.member.return_value = "a"
+        out = io.StringIO()
+        with mock.patch.dict(tool["cmd_status"].__globals__, {
+            "Node": lambda *a: node, "both": lambda *a: ((me, ""), (peer, "")), "refresh": lambda *a: None,
+            "gen_record": lambda *a: {"gen": 1, "lead": "a"}, "canary": lambda *a: (1, 1), "cert_end": lambda _: 1e11,
+        }), contextlib.redirect_stdout(out):
+            rc = tool["cmd_status"](argparse.Namespace(json=False, timeout=1))
+        return rc, out.getvalue()
+
+    def test_status_names_the_follow_and_who_raised_the_alarm(self):
+        both = dict(cluster_id="c", leader=11, term=4, version="3.7.4", revision=9, raft_index=9, applied=9, errors=[])
+        lead = dict(both, member_id=11, role="lead", learner=False, is_leader=True, db=143400, db_in_use=100000, quota=16777216)
+        follow = dict(both, member_id=8, role="follow", learner=True, is_leader=False, **FULL)
+        rc, out = self.status(lead, dict(follow, db=400000))
+        self.assertEqual((rc, out.splitlines()[-1]), (0, "HEALTHY"))
+        rc, out = self.status(lead, follow)
+        self.assertEqual((rc, out.splitlines()[-1]), (1, "DEGRADED"))
+        self.assertIn("Run `etcdduet rejoin --yes --fresh` on b   <--", out)
+        # The new copy would be as large as the file of the lead.
+        rc, out = self.status(dict(lead, db=16700000), follow)
+        self.assertEqual(rc, 1)
+        self.assertIn("Run `etcdduet ctl -- defrag` on this node, then `etcdduet rejoin --yes --fresh` on b   <--", out)
+        rc, out = self.status(dict(lead, errors=["memberID:8  alarm:NOSPACE "]), follow)
+        self.assertIn("memberID:8 alarm:NOSPACE, raised by b, the follow. See \"Database space exceeded\"", out)
+        rc, out = self.status(dict(lead, errors=["memberID:11 alarm:CORRUPT ", "memberID:99 alarm:NOSPACE "]), follow)
+        self.assertIn("memberID:11 alarm:CORRUPT, raised by this node, the lead; memberID:99 alarm:NOSPACE, raised by another member.", out)
 
 
 class ManualSwitch(unittest.TestCase):
@@ -206,6 +273,13 @@ class ManualSwitch(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.run_switch([(self.me, self.peer), (self.local, self.remote)], [self.initial, self.voters])
         self.assertEqual(self.written(), [("put", "--", tool["KEY_MARK"])])
+        self.node.save.assert_not_called()
+
+    def test_refuse_a_follow_whose_file_is_at_the_quota_before_any_write(self):
+        self.me.update(FULL)
+        with self.assertRaises(SystemExit):
+            self.run_switch([(self.me, self.peer)], [self.initial])
+        self.node.ctl.assert_not_called()
         self.node.save.assert_not_called()
 
     def test_refuse_when_the_lead_accepts_no_write(self):

@@ -27,6 +27,19 @@ While the version is 0.x, any release may change commands, options or output.
   request. A slow disk on the follow made this likely. `switch` now waits for the
   vote on this node first. If an earlier version stopped there, running `switch`
   again finishes it.
+- After `database space exceeded`, compacting and defragmenting the lead was not
+  enough. etcd refuses `defrag` on a learner, so the follow kept its large file, and
+  the lead or, after a `switch`, the new lead could refuse writes again while
+  `status` said HEALTHY. Now `status` reports a follow whose file is at the quota
+  while its contents are not, and names the commands that end it: `ctl -- defrag` on
+  the lead if its file is large too, then `rejoin --yes --fresh` on the follow.
+  `switch` refuses before it changes anything. `check` prints a warning on standard
+  error, and its report, reasons and exit code are unchanged. `status` also names
+  the node that raised an alarm. See
+  [Database space exceeded](docs/operations.md#database-space-exceeded).
+- New scenario e28: a quota of 16 MiB is reached, and both nodes accept writes
+  again after a new copy on the follow.
+
 - Add `expand`: a running pair becomes three voting members when a third
   machine exists, without a new cluster. It checks before every step, adds
   the third machine as a learner (`up --role third`), lets both learners vote
