@@ -203,7 +203,7 @@ bin/etcdduet check --prometheus --max-lag-entries 100
 | `check [--json] [--max-lag-entries N]` | 읽기 전용 복제 상태 점검. `--prometheus` 출력도 지원합니다. | 0 정상, 1 이상 |
 | `status [--json]` | 역할, 세대, 지연, follow까지 잰 표시 쓰기, 인증서 만료일, 옛 디렉터리 | 0 HEALTHY, 1 DEGRADED |
 | `verify [--keys-only] [--prefix P] [--min-keys N] [--hash] [--json]` | [최초 관측한 최신 리비전](docs/operations.ko.md#verify-lag)까지 복제된 뒤 같은 리비전에서 비교 | 0 일치, 1 차이 또는 지연, 2 확인 실패 |
-| `switch` | 계획된 역할 교대. follow에서 실행하면 lead에 쓴 값이 도착하는지 먼저 확인한 뒤 그 노드가 lead가 됩니다. 그다음 옛 lead에서 `rejoin --yes` | 0 끝남, 1 거절 또는 중간에 멈춤 |
+| `switch` | 계획된 역할 교대. follow에서 실행하면 [데이터베이스 파일이 용량 한도에 이른 경우](docs/operations.ko.md#데이터베이스-용량-초과) 거절하고, lead에 쓴 값이 도착하는지 먼저 확인한 뒤 그 노드가 lead가 됩니다. 그다음 옛 lead에서 `rejoin --yes` | 0 끝남, 1 거절 또는 중간에 멈춤 |
 | `promote --plan [--from-db]` | 이전 주 노드를 격리한 후 [승격 계획과 승인 절차](docs/recovery.ko.md)를 검토합니다 | 0 계획 생성, 1 거부 |
 | `rejoin [--yes] [--fresh]` | 이 노드를 새 디렉터리에서 상대의 follow로 만듭니다. 옛 디렉터리는 남깁니다 | 0 합류, 1 바뀐 것 없음 |
 | `expand [--other HOST]` | 이 쌍이 [투표 멤버 셋](docs/three-members.ko.md)이 될 수 있는지 검사하고 다음 단계를 알려 줍니다. `status`처럼 표시용 키 하나를 쓰는 것 말고는 바꾸지 않습니다 | 0 검사 모두 통과, 1 거절 |
@@ -387,7 +387,9 @@ Rocky Linux 9.8 x86_64 KubeVirt VM 두 대에서 투표 멤버와 학습자를 �
 - `--to` 없는 `backup`은 자료 볼륨 안에 쓰고 치우지 않습니다.
 - 노드의 설정(주소, 포트, 이미지)은 첫 `up`에서 정해집니다.
 - 압축과 용량 한도는 `--etcd-option`으로 넘기지 않으면 etcd에 아무것도 알려 주지
-  않습니다.
+  않습니다. etcd는 follow에서 `defrag`를 거부하므로 `database space exceeded`가 난 뒤에는 follow가
+  사본을 새로 받아야 합니다.
+  [데이터베이스 용량 초과](docs/operations.ko.md#데이터베이스-용량-초과)를 참고하세요.
 
 ## 관련 프로젝트
 

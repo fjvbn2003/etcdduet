@@ -7,7 +7,7 @@
 set -u
 cd "$(dirname "$0")/.." || exit 1
 # Check the whole selection before creating a sandbox or contacting the runtime.
-scenarios=(e01 e02 e03 e04 e05 e06 e07 e08 e09 e10 e11 e12 e14 e15 e16 e19 e20 e21 e22 e23 e24 e25 e26 e27)
+scenarios=(e01 e02 e03 e04 e05 e06 e07 e08 e09 e10 e11 e12 e14 e15 e16 e19 e20 e21 e22 e23 e24 e25 e26 e27 e28)
 [ "$#" -gt 0 ] || set -- "${scenarios[@]}"
 for requested in "$@"; do
   found=0
@@ -1371,6 +1371,53 @@ e27() { echo "== e27 change the image of a pair"
   expect a 0 "IDENTICAL" verify --hash --wait 20
   Ea down >/dev/null; expect a 0 "node up as lead" up
   [ "$(used a)" = "$new" ] && ok "a later plain \`up\` keeps the new image" || bad "a runs $(used a)"
+}
+
+# writes NODE COUNT: overwrite one key with 120 kB values until one is refused. Prints what happened.
+writes() {
+  local i o
+  for i in $(seq "$2"); do
+    o=$(qs "$1" put app/big < "$WORK/value")
+    [ "$o" = OK ] || { echo "write $i refused: $o"; return 1; }
+  done
+  echo "$2 writes of 120 kB accepted"
+}
+
+e28() { echo "== e28 the database reaches its quota, and the follow keeps its large file"
+  local out
+  head -c 90000 /dev/urandom | base64 > "$WORK/value"
+  # Each member lays out its file by itself. Take a pair whose follow is as close to the quota as its lead.
+  for _ in 1 2 3; do
+    UP_EXTRA="$UP_EXTRA --etcd-option quota-backend-bytes=16777216" fresh || return
+    out=$(writes a 400) && { bad "400 writes did not reach the quota of 16 MiB"; return 1; }
+    [ "$(sf b dbSize)" -ge 15938356 ] && break
+  done
+  case "$out" in *"database space exceeded"*) ok "$out";; *) bad "$out"; return 1;; esac
+  expect a 1 "alarm:NOSPACE, raised by" status
+  q a compact "$(rev a)" >/dev/null; sleep 1
+  q a alarm disarm >/dev/null           # a write: before it, etcd still counts the freed pages as in use
+  for _ in $(seq 60); do [ "$(sf b dbSizeInUse)" -lt 2000000 ] && break; sleep 0.5; done
+  expect a 1 "Run \`etcdduet ctl -- defrag\` on this node, then \`etcdduet rejoin --yes --fresh\` on $IP_B" status
+  q a defrag >/dev/null
+  expect b 1 "not supported for learner" ctl -- defrag
+  q a alarm disarm >/dev/null
+  echo "  lead: $(sf a dbSize) bytes, follow: $(sf b dbSize) bytes, $(sf b dbSizeInUse) in use"
+  expect b 1 "nothing changed: this node's database file is" switch
+  [ "$(role a) $(role b)" = "lead follow" ] && ok "A still leads" || bad "roles: A $(role a), B $(role b)"
+  expect a 1 "Run \`etcdduet rejoin --yes --fresh\` on $IP_B" status
+  expect b 1 "Run \`etcdduet rejoin --yes --fresh\` on this node" status
+  out=$(Ea check --json 2>/dev/null) || true
+  case "$out" in *database*|"") bad "check --json has a new field or no report: $out";; *) ok "the check report has no new field";; esac
+  case "$(Ea check 2>&1 >/dev/null)" in *"WARNING: the follow's database file"*) ok "check warns on standard error";; *) bad "no warning from check";; esac
+  echo "  without a new copy on the follow: $(writes a 5)"
+  expect b 0 "REJOINED" rejoin --yes --fresh
+  q a alarm disarm >/dev/null
+  echo "  lead: $(sf a dbSize) bytes, follow: $(sf b dbSize) bytes"
+  out=$(writes a 60) && ok "A: $out" || bad "A after the new copy: $out"
+  expect a 0 "HEALTHY" status
+  expect a 0 "IDENTICAL" verify --wait 20
+  expect b 0 "leads generation 2 now" switch
+  out=$(writes b 20) && ok "B as the new lead: $out" || bad "B as the new lead: $out"
 }
 
 T_START=$(ms)

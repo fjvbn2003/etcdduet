@@ -22,7 +22,7 @@ will do: see [Test hosts](#test-hosts) and [Not measured](#not-measured).
   [e05](#e05) [e06](#e06) [e07](#e07) [e08](#e08) [e09](#e09) [e10](#e10)
   [e11](#e11) [e12](#e12) [e14](#e14) [e15](#e15) [e16](#e16) [e19](#e19)
   [e20](#e20) [e21](#e21) [e22](#e22) [e23](#e23) [e24](#e24) [e25](#e25)
-  [e26](#e26) [e27](#e27)
+  [e26](#e26) [e27](#e27) [e28](#e28)
 - [Where the measurement differed from the plan](#plan)
 - [Where etcd differed from its documentation, or surprised](#upstream)
 - [Not measured](#not-measured)
@@ -1277,6 +1277,26 @@ must be refused. By default the
 first image is a second tag of the same one. `ETCDDUET_TEST_OLD_IMAGE` names a
 real older one.
 
+<a id="e28"></a>
+
+## e28: the quota is reached
+
+Both nodes run with a quota of 16 MiB, and one key is overwritten with 120 kB
+values until etcd refuses a write. `status` must name the node that raised the
+alarm. After `compact` it must name `defrag` on the lead as the first step. After
+that `defrag` and `alarm disarm` the follow still has its large file. `switch` must
+refuse there without a change, and `status` on both nodes must name
+`rejoin --yes --fresh` on the follow. After that and one more `alarm disarm` the lead
+must accept 60 writes of 120 kB, and after a `switch` the new lead 20.
+
+Without the new copy the result differs from run to run, because each member
+lays out its file by itself. The scenario prints it and does not require it. In
+[three runs](../test/results/0.1.0-x86_64-docker-e28-quota.log) the follow kept
+a file of 16.5 to 16.8 MB with 0.1 to 0.3 MB in use. The lead then refused the first
+or second write in two runs and accepted five in the third. If the file of the follow
+stays below 95 percent of the quota, the scenario takes another pair, up to three
+times.
+
 <a id="plan"></a>
 
 ## Where the measurement differed from the plan
@@ -1367,6 +1387,6 @@ The timings in the original reports above remain the original measurements.
 | Restoring a `backup` into a pair | No command for it in 0.1.0 | |
 | An etcd upgrade of a pair | One image | Two image tags |
 | A pair left with two voters after one of them is lost for good | The repair (`--force-new-cluster` on a voter) is etcd's own and was not run | |
-| A database larger than about 180 MB, long compaction histories, quota alarms | The largest run is 1,000,000 small keys | |
+| A database larger than about 180 MB, long compaction histories, a quota above 16 MiB that is reached | The largest run is 1,000,000 small keys | |
 | A run on a host with nothing else running | Between 3 and 68 containers of other projects ran on the host at the start or end of a run | The same commands on an idle machine |
 | Why Docker Desktop cut a published port when another network was taken off the container | Worked around in the rig, not understood | |

@@ -157,6 +157,66 @@ write the unit with `quadlet` and start it.
 Scenario [e27](scenarios.md#e27) covers these steps. Going back to an older
 etcd was not tried. The Quadlet steps were not run.
 
+## Database space exceeded
+
+etcd stops accepting writes when the database file of any member reaches the
+quota (`quota-backend-bytes`, 2 GiB if it is not set). It compares the size of
+the file, including the space inside that is free again. `defrag` gives that
+space back, but etcd refuses it on a learner ("rpc not supported for learner").
+After the usual cure on the lead alone, the follow keeps its large file. The
+next writes can then raise the alarm again, and after a `switch` the new lead
+can refuse them.
+
+`status` shows which node raised the alarm. It reports a fault when the file of
+the follow is at 95 percent of the quota or more and at most 80 percent of the
+quota is in use. That is the lower figure of the two nodes, because etcd counts
+freed space as in use until its next write:
+
+```text
+the follow's database file         16.7 MB, 139.3 kB of it in use, quota 16.8 MB. At the quota the lead refuses writes too. Run `etcdduet rejoin --yes --fresh` on 10.112.77.12   <--
+```
+
+If the file of the lead is above 80 percent of the quota, the row first names
+`etcdduet ctl -- defrag` on the lead. The lead sends its file with the free space
+in it, so without `defrag` the new copy is as large as before.
+
+`switch` refuses in the same state and changes nothing. `check` prints a warning
+on standard error. Its report and exit code do not change.
+
+1. Pause the clients. Make a backup with `backup`.
+2. On the lead, remove the old revisions and shrink the file. `REVISION` is the
+   revision that `status` shows. Clients that still need older revisions, such
+   as watchers that resume, cannot get them afterwards.
+
+   ```sh
+   bin/etcdduet ctl -- compact REVISION
+   bin/etcdduet ctl -- defrag
+   ```
+
+3. On the follow, fetch a new copy, after `defrag` on the lead. The pair has one
+   copy until this ends. The old directory is kept in the data volume and takes
+   its space until you remove it.
+
+   ```sh
+   bin/etcdduet rejoin --yes --fresh
+   ```
+
+4. On the lead, end the alarm. Then check both nodes and let the clients write.
+
+   ```sh
+   bin/etcdduet ctl -- alarm disarm
+   bin/etcdduet status
+   bin/etcdduet verify --wait 60
+   ```
+
+If most of the file is still in use after the compaction, the data itself is
+too large for the quota. Delete keys and compact again. Changing the quota of an
+existing pair was not tried.
+
+Scenario [e28](scenarios.md#e28) runs these steps with a quota of 16 MiB, without
+the backup and with an extra `alarm disarm` before the new copy. A larger quota
+was not tried.
+
 ## An interrupted manual switch
 
 Use `switch` on the intended lead with both nodes available. It verifies the

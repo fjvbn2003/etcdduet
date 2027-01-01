@@ -1,0 +1,189 @@
+Four runs of scenario e28, one after the other: first the tool without the change that e28 tests, then three times with it. Moved to other ports and another subnet.
+
+######## without the change
+Test run ed-36bbd6e0465b852f609b07a0
+etcdduet scenarios, 2026-12-31T08:22:07Z
+  | etcdduet 0.1.0
+  | python 3.12.3, Linux 6.8.0-155-generic x86_64
+  | runtime docker: client 28.0.4, server 28.0.4 linux/amd64
+  | image gcr.io/etcd-development/etcd:v3.7.4: id sha256:f4ffa6a96403c4245617d1ce46b6530a2359e79fbbff85face0ae305f9a811dd, linux/amd64, 60.5 MB
+  | image digest gcr.io/etcd-development/etcd@sha256:47d217be8ec4ca943954b5f4bf8029ee9bc0ffb05fbe2a44d579a1f640e03ed4
+  | etcd in the image: etcd Version: 3.7.4; Git SHA: 2e8a5c9; Go Version: go1.26.11; Go OS/Arch: linux/amd64
+  | GNU bash, version 5.2.21(1)-release (x86_64-pc-linux-gnu)
+  | openssl on the host (used by `etcdduet secret`): OpenSSL 3.0.13 30 Jan 2024 (Library: OpenSSL 3.0.13 30 Jan 2024)
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 1
+== e28 the database reaches its quota, and the follow keeps its large file
+  ok    write 122 refused: Error: etcdserver: mvcc: database space exceeded
+  FAIL  status on a: expected exit 1 and 'alarm:NOSPACE, raised by', got exit 1
+  | this node                          lead (voting member, leader), etcd 3.7.4, generation 1, revision 125, raft index 136, db 17.0 MB
+  | peer                               follow (learner), etcd 3.7.4, generation 1, revision 125, raft index 136, db 17.0 MB
+  | etcd reports                       memberID:17675249350839237442  alarm:NOSPACE   <--
+  | etcd reports                       memberID:17675249350839237442  alarm:NOSPACE   <--
+  | the follow is behind by            0 raft entries (lead at 136)
+  | canary                             failed (etcdserver: mvcc: database space exceeded)   <--
+  | certificates                       valid until 2036-12-28 (3649 days)
+  | DEGRADED
+  FAIL  status on a: expected exit 1 and 'Run `etcdduet ctl -- defrag` on this node, then `etcdduet rejoin --yes --fresh` on 10.112.83.12', got exit 1
+  | this node                          lead (voting member, leader), etcd 3.7.4, generation 1, revision 125, raft index 140, db 17.0 MB
+  | peer                               follow (learner), etcd 3.7.4, generation 1, revision 125, raft index 140, db 17.0 MB
+  | the follow is behind by            0 raft entries (lead at 140)
+  | canary                             failed (etcdserver: mvcc: database space exceeded)   <--
+  | certificates                       valid until 2036-12-28 (3649 days)
+  | DEGRADED
+  ok    ctl on b: exit 1, {"level":"warn","ts":"2026-12-31T08:22:33.253415Z","logger":"etcd-client","caller":"v3/retry_interceptor.go:68","msg":"retrying of unary invoker failed","target":"etcd-endpoints://0x1548a59ae00/127.0.0.1:2379","peer":"Peer{Addr: '
+  lead: 143360 bytes, follow: 17018880 bytes, 139264 in use
+  FAIL  switch on b: expected exit 1 and 'nothing changed: this node's database file is', got exit 1
+  | etcdduet: switch stopped: peer 10.112.83.11: etcdserver: mvcc: database space exceeded
+  |   See `etcdduet status`; running `etcdduet switch` here again carries on from where it stopped.
+  ok    A still leads
+  FAIL  status on a: expected exit 1 and 'Run `etcdduet rejoin --yes --fresh` on 10.112.83.12', got exit 1
+  | this node                          lead (voting member, leader), etcd 3.7.4, generation 1, revision 126, raft index 146, db 266.2 kB
+  | peer                               follow (learner), etcd 3.7.4, generation 1, revision 126, raft index 146, db 17.0 MB
+  | etcd reports                       memberID:10408755772146394596  alarm:NOSPACE   <--
+  | etcd reports                       memberID:10408755772146394596  alarm:NOSPACE   <--
+  | the follow is behind by            0 raft entries (lead at 146)
+  | canary                             failed (etcdserver: mvcc: database space exceeded)   <--
+  | certificates                       valid until 2036-12-28 (3649 days)
+  | DEGRADED
+  FAIL  status on b: expected exit 1 and 'Run `etcdduet rejoin --yes --fresh` on this node', got exit 1
+  | this node                          follow (learner), etcd 3.7.4, generation 1, revision 126, raft index 147, db 17.0 MB
+  | peer                               lead (voting member, leader), etcd 3.7.4, generation 1, revision 126, raft index 147, db 266.2 kB
+  | etcd reports                       memberID:10408755772146394596  alarm:NOSPACE   <--
+  | etcd reports                       memberID:10408755772146394596  alarm:NOSPACE   <--
+  | the follow is behind by            0 raft entries (lead at 147)
+  | canary                             failed (etcdserver: mvcc: database space exceeded)   <--
+  | certificates                       valid until 2036-12-28 (3649 days)
+  | DEGRADED
+  ok    the check report has no new field
+  FAIL  no warning from check
+  without a new copy on the follow: write 1 refused: Error: etcdserver: mvcc: database space exceeded
+  ok    rejoin on b: exit 0, REJOINED in 17223 ms: this node follows 10.112.83.11 (generation 1); caught up to revision 126 8079 ms after its container started
+  lead: 266240 bytes, follow: 266240 bytes
+  ok    A: 60 writes of 120 kB accepted
+  ok    status on a: exit 0, HEALTHY
+  ok    verify on a: exit 0, IDENTICAL: 3 keys at revision 187 (keys, values, revisions and leases, 0.1 s)
+  ok    switch on b: exit 0, switched in 843 ms: this node (10.112.83.12) leads generation 2 now (in sync and promoted after 336 ms, leadership moved after 688 ms; two voting members for 508 ms)
+  ok    B as the new lead: 20 writes of 120 kB accepted
+  (e28 took 55 s)
+
+passed 10, failed 6, in 57 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 0
+exit 1
+
+######## with the change, run 1
+Test run ed-96696f30ad1321c8a562716a
+etcdduet scenarios, 2026-12-31T08:23:04Z
+  | etcdduet 0.1.0
+  | python 3.12.3, Linux 6.8.0-155-generic x86_64
+  | runtime docker: client 28.0.4, server 28.0.4 linux/amd64
+  | image gcr.io/etcd-development/etcd:v3.7.4: id sha256:f4ffa6a96403c4245617d1ce46b6530a2359e79fbbff85face0ae305f9a811dd, linux/amd64, 60.5 MB
+  | image digest gcr.io/etcd-development/etcd@sha256:47d217be8ec4ca943954b5f4bf8029ee9bc0ffb05fbe2a44d579a1f640e03ed4
+  | etcd in the image: etcd Version: 3.7.4; Git SHA: 2e8a5c9; Go Version: go1.26.11; Go OS/Arch: linux/amd64
+  | GNU bash, version 5.2.21(1)-release (x86_64-pc-linux-gnu)
+  | openssl on the host (used by `etcdduet secret`): OpenSSL 3.0.13 30 Jan 2024 (Library: OpenSSL 3.0.13 30 Jan 2024)
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 2
+== e28 the database reaches its quota, and the follow keeps its large file
+  ok    write 111 refused: Error: etcdserver: mvcc: database space exceeded
+  ok    status on a: exit 1, etcd reports                       memberID:3256840191597217327 alarm:NOSPACE, raised by 10.112.83.12, the follow. See "Database space exceeded" in docs/operations.md   <--
+  ok    status on a: exit 1, the follow's database file         16.7 MB, 139.3 kB of it in use, quota 16.8 MB. At the quota the lead refuses writes too. Run `etcdduet ctl -- defrag` on this node, then `etcdduet rejoin --yes --fresh` on 10.112.83.12   <--
+  ok    ctl on b: exit 1, {"level":"warn","ts":"2026-12-31T08:23:53.730776Z","logger":"etcd-client","caller":"v3/retry_interceptor.go:68","msg":"retrying of unary invoker failed","target":"etcd-endpoints://0x690bf788e00/127.0.0.1:2379","peer":"Peer{Addr: '
+  lead: 143360 bytes, follow: 16699392 bytes, 262144 in use
+  ok    switch on b: exit 1, etcdduet: nothing changed: this node's database file is 16.7 MB, 135.2 kB of it in use, quota 16.8 MB.
+  ok    A still leads
+  ok    status on a: exit 1, the follow's database file         16.7 MB, 135.2 kB of it in use, quota 16.8 MB. At the quota the lead refuses writes too. Run `etcdduet rejoin --yes --fresh` on 10.112.83.12   <--
+  ok    status on b: exit 1, the follow's database file         16.7 MB, 270.3 kB of it in use, quota 16.8 MB. At the quota the lead refuses writes too. Run `etcdduet rejoin --yes --fresh` on this node   <--
+  ok    the check report has no new field
+  ok    check warns on standard error
+  without a new copy on the follow: write 2 refused: Error: etcdserver: mvcc: database space exceeded
+  ok    rejoin on b: exit 0, REJOINED in 9341 ms: this node follows 10.112.83.11 (generation 1); caught up to revision 117 829 ms after its container started
+  lead: 397312 bytes, follow: 397312 bytes
+  ok    A: 60 writes of 120 kB accepted
+  ok    status on a: exit 0, HEALTHY
+  ok    verify on a: exit 0, IDENTICAL: 3 keys at revision 178 (keys, values, revisions and leases, 0.1 s)
+  ok    switch on b: exit 0, switched in 982 ms: this node (10.112.83.12) leads generation 2 now (in sync and promoted after 502 ms, leadership moved after 805 ms; two voting members for 481 ms)
+  ok    B as the new lead: 20 writes of 120 kB accepted
+  (e28 took 71 s)
+
+passed 16, failed 0, in 72 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 1
+exit 0
+
+######## with the change, run 2
+Test run ed-65d65de345e4c12f4d28da0a
+etcdduet scenarios, 2026-12-31T08:24:17Z
+  | etcdduet 0.1.0
+  | python 3.12.3, Linux 6.8.0-155-generic x86_64
+  | runtime docker: client 28.0.4, server 28.0.4 linux/amd64
+  | image gcr.io/etcd-development/etcd:v3.7.4: id sha256:f4ffa6a96403c4245617d1ce46b6530a2359e79fbbff85face0ae305f9a811dd, linux/amd64, 60.5 MB
+  | image digest gcr.io/etcd-development/etcd@sha256:47d217be8ec4ca943954b5f4bf8029ee9bc0ffb05fbe2a44d579a1f640e03ed4
+  | etcd in the image: etcd Version: 3.7.4; Git SHA: 2e8a5c9; Go Version: go1.26.11; Go OS/Arch: linux/amd64
+  | GNU bash, version 5.2.21(1)-release (x86_64-pc-linux-gnu)
+  | openssl on the host (used by `etcdduet secret`): OpenSSL 3.0.13 30 Jan 2024 (Library: OpenSSL 3.0.13 30 Jan 2024)
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 1
+== e28 the database reaches its quota, and the follow keeps its large file
+  ok    write 112 refused: Error: etcdserver: mvcc: database space exceeded
+  ok    status on a: exit 1, etcd reports                       memberID:5746022035023254030 alarm:NOSPACE, raised by this node, the lead. See "Database space exceeded" in docs/operations.md   <--
+  ok    status on a: exit 1, the follow's database file         16.5 MB, 139.3 kB of it in use, quota 16.8 MB. At the quota the lead refuses writes too. Run `etcdduet ctl -- defrag` on this node, then `etcdduet rejoin --yes --fresh` on 10.112.83.12   <--
+  ok    ctl on b: exit 1, {"level":"warn","ts":"2026-12-31T08:25:39.402124Z","logger":"etcd-client","caller":"v3/retry_interceptor.go:68","msg":"retrying of unary invoker failed","target":"etcd-endpoints://0x1c87dd126e00/127.0.0.1:2379","peer":"Peer{Addr: 
+  lead: 143360 bytes, follow: 16547840 bytes, 139264 in use
+  ok    switch on b: exit 1, etcdduet: nothing changed: this node's database file is 16.5 MB, 139.3 kB of it in use, quota 16.8 MB.
+  ok    A still leads
+  ok    status on a: exit 1, the follow's database file         16.5 MB, 139.3 kB of it in use, quota 16.8 MB. At the quota the lead refuses writes too. Run `etcdduet rejoin --yes --fresh` on 10.112.83.12   <--
+  ok    status on b: exit 1, the follow's database file         16.5 MB, 262.1 kB of it in use, quota 16.8 MB. At the quota the lead refuses writes too. Run `etcdduet rejoin --yes --fresh` on this node   <--
+  ok    the check report has no new field
+  ok    check warns on standard error
+  without a new copy on the follow: 5 writes of 120 kB accepted
+  ok    rejoin on b: exit 0, REJOINED in 10060 ms: this node follows 10.112.83.11 (generation 1); caught up to revision 121 990 ms after its container started
+  lead: 1130496 bytes, follow: 1130496 bytes
+  ok    A: 60 writes of 120 kB accepted
+  ok    status on a: exit 0, HEALTHY
+  ok    verify on a: exit 0, IDENTICAL: 3 keys at revision 182 (keys, values, revisions and leases, 0.1 s)
+  ok    switch on b: exit 0, switched in 884 ms: this node (10.112.83.12) leads generation 2 now (in sync and promoted after 366 ms, leadership moved after 710 ms; two voting members for 518 ms)
+  ok    B as the new lead: 20 writes of 120 kB accepted
+  (e28 took 104 s)
+
+passed 16, failed 0, in 106 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 1
+exit 0
+
+######## with the change, run 3
+Test run ed-bc6beba5fa6a3e55a8cd8194
+etcdduet scenarios, 2026-12-31T08:26:03Z
+  | etcdduet 0.1.0
+  | python 3.12.3, Linux 6.8.0-155-generic x86_64
+  | runtime docker: client 28.0.4, server 28.0.4 linux/amd64
+  | image gcr.io/etcd-development/etcd:v3.7.4: id sha256:f4ffa6a96403c4245617d1ce46b6530a2359e79fbbff85face0ae305f9a811dd, linux/amd64, 60.5 MB
+  | image digest gcr.io/etcd-development/etcd@sha256:47d217be8ec4ca943954b5f4bf8029ee9bc0ffb05fbe2a44d579a1f640e03ed4
+  | etcd in the image: etcd Version: 3.7.4; Git SHA: 2e8a5c9; Go Version: go1.26.11; Go OS/Arch: linux/amd64
+  | GNU bash, version 5.2.21(1)-release (x86_64-pc-linux-gnu)
+  | openssl on the host (used by `etcdduet secret`): OpenSSL 3.0.13 30 Jan 2024 (Library: OpenSSL 3.0.13 30 Jan 2024)
+containers of other projects running on this host when the run started (they share its CPU and disk, so they affect the timings below): 2
+== e28 the database reaches its quota, and the follow keeps its large file
+  ok    write 117 refused: Error: etcdserver: mvcc: database space exceeded
+  ok    status on a: exit 1, etcd reports                       memberID:8647476186896740659 alarm:NOSPACE, raised by 10.112.83.12, the follow. See "Database space exceeded" in docs/operations.md   <--
+  ok    status on a: exit 1, the follow's database file         16.8 MB, 139.3 kB of it in use, quota 16.8 MB. At the quota the lead refuses writes too. Run `etcdduet ctl -- defrag` on this node, then `etcdduet rejoin --yes --fresh` on 10.112.83.12   <--
+  ok    ctl on b: exit 1, {"level":"warn","ts":"2026-12-31T08:26:30.479961Z","logger":"etcd-client","caller":"v3/retry_interceptor.go:68","msg":"retrying of unary invoker failed","target":"etcd-endpoints://0x2d73a2b00c00/127.0.0.1:2379","peer":"Peer{Addr: 
+  lead: 143360 bytes, follow: 16785408 bytes, 139264 in use
+  ok    switch on b: exit 1, etcdduet: nothing changed: this node's database file is 16.8 MB, 139.3 kB of it in use, quota 16.8 MB.
+  ok    A still leads
+  ok    status on a: exit 1, the follow's database file         16.8 MB, 139.3 kB of it in use, quota 16.8 MB. At the quota the lead refuses writes too. Run `etcdduet rejoin --yes --fresh` on 10.112.83.12   <--
+  ok    status on b: exit 1, the follow's database file         16.8 MB, 270.3 kB of it in use, quota 16.8 MB. At the quota the lead refuses writes too. Run `etcdduet rejoin --yes --fresh` on this node   <--
+  ok    the check report has no new field
+  ok    check warns on standard error
+  without a new copy on the follow: write 1 refused: Error: etcdserver: mvcc: database space exceeded
+  ok    rejoin on b: exit 0, REJOINED in 16682 ms: this node follows 10.112.83.11 (generation 1); caught up to revision 121 7787 ms after its container started
+  lead: 270336 bytes, follow: 270336 bytes
+  ok    A: 60 writes of 120 kB accepted
+  ok    status on a: exit 0, HEALTHY
+  ok    verify on a: exit 0, IDENTICAL: 3 keys at revision 182 (keys, values, revisions and leases, 0.2 s)
+  ok    switch on b: exit 0, switched in 849 ms: this node (10.112.83.12) leads generation 2 now (in sync and promoted after 353 ms, leadership moved after 676 ms; two voting members for 496 ms)
+  ok    B as the new lead: 20 writes of 120 kB accepted
+  (e28 took 55 s)
+
+passed 16, failed 0, in 57 s
+scenarios repeated because the runtime's port forwarding failed after a network change: none
+containers of other projects running on this host when the run ended: 1
+exit 0

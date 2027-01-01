@@ -209,7 +209,7 @@ To try a partition on a disposable pair, run
 | `check [--json] [--max-lag-entries N]` | Read-only replication checks. Also accepts `--prometheus`. | 0 healthy, 1 degraded |
 | `status [--json]` | Roles, generation, lag, a marker write timed to the follow, certificate expiry, old directories | 0 HEALTHY, 1 DEGRADED |
 | `verify [--keys-only] [--prefix P] [--min-keys N] [--hash] [--json]` | [Wait for the initial high-water mark](docs/operations.md#verification-during-replication-lag) and compare at a fixed revision | 0 identical, 1 different or behind, 2 check failed |
-| `switch` | Planned exchange of roles. Run on the follow: it waits until a write on the lead has arrived, then it becomes the lead; after that `rejoin --yes` on the old lead | 0 done, 1 refused or stopped half way |
+| `switch` | Planned exchange of roles. Run on the follow: it refuses when [its database file is at the quota](docs/operations.md#database-space-exceeded) and waits until a write on the lead has arrived, then it becomes the lead; after that `rejoin --yes` on the old lead | 0 done, 1 refused or stopped half way |
 | `promote --plan [--from-db]` | Review [the candidate and confirmation procedure](docs/recovery.md) after fencing the voter | 0 plan created, 1 refused |
 | `rejoin [--yes] [--fresh]` | Make this node the follow of the peer on a new directory; the old one is kept | 0 joined, 1 nothing changed |
 | `expand [--other HOST]` | Check whether the pair can become [three voting members](docs/three-members.md) and name the next step. Writes one marker key, as `status` does, and changes nothing else | 0 every check passed, 1 refused |
@@ -400,7 +400,9 @@ The full list, with what would be needed to measure each item, is in
 - `backup` without `--to` writes into the data volume and never cleans up.
 - A node's settings (addresses, ports, image) are fixed at its first `up`.
 - etcd is told nothing about compaction or quota unless you pass
-  `--etcd-option`.
+  `--etcd-option`. etcd refuses `defrag` on the follow, so after
+  `database space exceeded` the follow needs a new copy. See
+  [Database space exceeded](docs/operations.md#database-space-exceeded).
 
 ## Related
 

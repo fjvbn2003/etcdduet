@@ -20,9 +20,10 @@ image digest and the etcd version.
 | [`0.1.0-arm64-docker-e00.log`](0.1.0-arm64-docker-e00.log) | The exploration that settled how `promote` works (`make explore`): plain etcd, no TLS, no checks | 2026-12-10 21:48 | the findings are in [docs/scenarios.md](../../docs/scenarios.md#e00) |
 | [`0.1.0-x86_64-ci-docker.log`](0.1.0-x86_64-ci-docker.log) | All 18 scenarios in CI (GitHub Actions run [49226887280](https://github.com/fjvbn2003/etcdduet/actions/runs/49226887280), commit e07b5c3): ubuntu-24.04 x86_64 runner, Docker 28.0.4. Cut from the job's log, the runner's timestamps removed; the first line says so | 2026-12-14 06:25 | 143 passed, 0 failed, 993 s |
 | [`0.1.0-x86_64-ci-podman.log`](0.1.0-x86_64-ci-podman.log) | The same run, the Podman job: Podman 4.9.3 as the runner's unprivileged user | 2026-12-14 06:25 | 143 passed, 0 failed, 1057 s |
+| [`0.1.0-x86_64-docker-e28-quota.log`](0.1.0-x86_64-docker-e28-quota.log) | Scenario e28 once without the change it tests and three times with it (not yet committed). An x86_64 virtual machine, Docker 28.0.4. Put together from four logs, as its first line says | 2026-12-31 08:22 | without the change: 10 passed, 6 failed, as they should. With it: 16 passed, 0 failed, three times |
 | [`0.1.0-arm64-docker-run0-bridge-link.log`](0.1.0-arm64-docker-run0-bridge-link.log) | All 18 scenarios on the rig as it was before its link network was made internal. Same tool, same scenarios. Kept as the example of the rig's safeguard: three scenarios were repeated | 2026-12-10 20:28 | 143 passed, 0 failed, 1135 s; e08, e10 and e11 repeated |
 
-All of them except the two CI files: etcdduet 0.1.0, etcd 3.7.4
+All of them except the two CI files and the e28 file: etcdduet 0.1.0, etcd 3.7.4
 (`gcr.io/etcd-development/etcd@sha256:47d217be8ec4ca943954b5f4bf8029ee9bc0ffb05fbe2a44d579a1f640e03ed4`),
 Docker 29.7.2 on macOS (Darwin 25.5.0, arm64), both nodes as containers on
 that one host.

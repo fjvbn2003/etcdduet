@@ -146,6 +146,58 @@ Quadlet 노드는 유닛을 멈추고 두 명령을 실행한 뒤, 다시 `down`
 이 절차는 시나리오 [e27](scenarios.md#e27)에 있습니다. 이전 버전의 etcd로 되돌리는 과정은
 시험하지 않았고, Quadlet 절차도 실행하지 않았습니다.
 
+## 데이터베이스 용량 초과
+
+etcd는 멤버 하나라도 데이터베이스 파일이 용량 한도(`quota-backend-bytes`, 지정하지 않으면
+2 GiB)에 이르면 쓰기를 거부합니다. 파일 안에서 이미 비워진 공간까지 포함한 파일 크기로 판단합니다.
+`defrag`를 실행하면 빈 공간을 돌려주지만, etcd는 학습자에서 이 명령을 거부합니다("rpc not
+supported for learner"). 그래서 lead만 정리하면 follow의 파일은 큰 채로 남습니다. 이후 쓰기에서
+경보가 다시 발생할 수 있고, `switch`를 하면 새 lead가 쓰기를 거부할 수 있습니다.
+
+`status`는 어느 노드가 경보를 냈는지 보여 줍니다. follow의 파일이 한도의 95% 이상인데 실제 사용량이
+한도의 80% 이하이면 오류로 표시합니다. etcd는 비운 공간을 다음 쓰기 전까지 사용 중으로 세므로 두 노드의
+값 중 작은 쪽을 씁니다.
+
+```text
+the follow's database file         16.7 MB, 139.3 kB of it in use, quota 16.8 MB. At the quota the lead refuses writes too. Run `etcdduet rejoin --yes --fresh` on 10.112.77.12   <--
+```
+
+lead의 파일도 한도의 80%를 넘으면 lead에서 실행할 `etcdduet ctl -- defrag`를 먼저 안내합니다.
+lead는 빈 공간이 든 파일을 그대로 보내므로, `defrag`를 건너뛰면 새 사본도 전과 같은 크기가 됩니다.
+
+이 상태에서는 `switch`도 아무것도 바꾸지 않고 거부합니다. `check`는 표준 오류로 경고를 출력하며
+보고서와 종료 코드는 바뀌지 않습니다.
+
+1. 클라이언트의 쓰기를 멈추고 `backup`으로 백업합니다.
+2. lead에서 이전 리비전을 지우고 파일을 줄입니다. `REVISION`에는 `status`에 나온 revision을
+   넣습니다. 이전 리비전이 필요한 클라이언트(이어서 받는 watch 등)는 이후 그 값을 읽을 수 없습니다.
+
+   ```sh
+   bin/etcdduet ctl -- compact REVISION
+   bin/etcdduet ctl -- defrag
+   ```
+
+3. lead에서 `defrag`를 마친 뒤 follow에서 사본을 새로 받습니다. 끝날 때까지 사본은 하나뿐입니다. 이전
+   디렉터리는 데이터 볼륨에 남아 있으며 직접 지울 때까지 공간을 차지합니다.
+
+   ```sh
+   bin/etcdduet rejoin --yes --fresh
+   ```
+
+4. lead에서 경보를 해제합니다. 두 노드를 확인한 뒤 쓰기를 재개합니다.
+
+   ```sh
+   bin/etcdduet ctl -- alarm disarm
+   bin/etcdduet status
+   bin/etcdduet verify --wait 60
+   ```
+
+compact 뒤에도 파일 대부분이 사용 중이면 데이터 자체가 한도에 비해 큰 것입니다. 키를 지우고 다시
+compact합니다. 이미 만든 쌍의 한도를 바꾸는 방법은 시험하지 않았습니다.
+
+시나리오 [e28](scenarios.md#e28)은 한도 16 MiB로 백업을 뺀 나머지 절차를 실행하며, 사본을 새로 받기
+전에도 경보를 한 번 해제합니다. 더 큰 한도는 시험하지 않았습니다.
+
 ## 수동 전환 중 응답이 끊긴 경우
 
 양쪽에 접근할 수 있을 때만 새 lead에서 `switch`를 실행합니다. 먼저 두 멤버를

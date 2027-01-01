@@ -61,6 +61,7 @@ KEY_SWITCH = KEYS + "switch"        # exists only while a `switch` is under way:
 KEY_EXPAND = KEYS + "expand"        # while an `expand` is under way: the three members and who is prepared; or that it was rolled back
 HOST_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,255}$")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
+DEFAULT_QUOTA = 2 * 1024 ** 3       # etcd's own, when quota-backend-bytes is not set
 BUMP = 1000000                      # how far `promote` moves the revision forward by default
 NODE_CN = "etcdduet-node"           # common name of the certificate both members use; the peer port accepts no other
 TLS_FILES = ("ca.crt", "node.crt", "node.key", "root.crt", "root.key", "client.crt", "client.key")
@@ -539,6 +540,8 @@ def facts(node, where, timeout=5, via=None, grace=20):
          "raft_index": int(s.get("raftIndex", 0)), "applied": int(s.get("raftAppliedIndex", 0)),
          "term": int(s.get("raftTerm", 0)), "version": s.get("version", "?"), "db": int(s.get("dbSize", 0)),
          "db_in_use": int(s.get("dbSizeInUse", 0)), "errors": errors}
+    if type(s.get("dbSizeQuota")) is int:
+        f["quota"] = s["dbSizeQuota"]
     f["is_leader"] = f["leader"] != 0 and f["leader"] == f["member_id"]
     if f["learner"]:
         f["role"] = "follow"
@@ -547,6 +550,48 @@ def facts(node, where, timeout=5, via=None, grace=20):
     else:
         f["role"] = "voter"            # a voting member that is not the leader: only during `switch`
     return f
+
+
+def quota_of(node, f):
+    """The quota of this member in bytes. Below zero means none."""
+    quota = f.get("quota")
+    if quota is None:                           # etcd before 3.6 does not report it
+        try:
+            quota = int((node.st.get("etcd_options") or {}).get("quota-backend-bytes") or 0)
+        except (TypeError, ValueError):
+            quota = 0
+    return quota or DEFAULT_QUOTA
+
+
+def full_of_free_space(node, f, lead):
+    """The size of a follow's database file when it is near the quota although its contents are not, or "".
+
+    etcd compares the quota with the size of the file, free pages included, and every member does so for itself. A
+    learner above the quota raises the alarm for the whole cluster, and the lead refuses writes with a small file of
+    its own. `defrag` gives the free pages back, but etcd refuses it on a learner. A new join does the same.
+    etcd counts pages that a compaction freed as in use until its next write. Both nodes hold the same keys, so the
+    lower of their two figures is the better one: after `defrag` that of the lead is exact.
+    """
+    size_, used, quota = f.get("db", 0), f.get("db_in_use", 0), quota_of(node, f)
+    used = min(used, lead.get("db_in_use") or used)
+    if not f.get("learner") or not used or quota < 0 or size_ < 0.95 * quota or used > 0.8 * quota:
+        return ""
+    return "%s, %s of it in use, quota %s" % (size(size_), size(used), size(quota))
+
+
+def new_copy(node, lead, lead_name, follow, follow_name):
+    """What ends the state above. The lead sends its file as it is, free pages included, so its file has to be small first."""
+    first = "`etcdduet ctl -- defrag` on %s, then " % lead_name if lead.get("db", 0) > 0.8 * quota_of(node, follow) else ""
+    return first + "`etcdduet rejoin --yes --fresh` on %s" % follow_name
+
+
+def name_alarms(errors, members_):
+    """etcd's own words, plus which node raised an alarm. etcd names it by a number that `member list` shows in hex."""
+    def named(m):
+        who = [name for name, f in members_ if f and f["member_id"] == int(m.group(1))]
+        text = "%s alarm:%s, raised by %s" % (m.group(0).split()[0], m.group(2), who[0] if who else "another member")
+        return text + (". See \"Database space exceeded\" in docs/operations.md" if m.group(2) == "NOSPACE" else "")
+    return "; ".join(re.sub(r"memberID:([0-9]{1,20})\s+alarm:([A-Z]+)", named, e).strip() for e in errors)
 
 
 def try_facts(node, where, timeout=5):
@@ -1722,6 +1767,9 @@ def cmd_check(args):
                 faults.append("lag_exceeded")
             if lag and follow_stalled(node, "peer" if me is lead else "local", follow["applied"], args.timeout):
                 faults.append("replication_stalled")
+            full = full_of_free_space(node, follow, lead)
+            if full:                            # not a reason of the report, whose names are fixed
+                print("etcdduet: WARNING: the follow's database file is %s. See `etcdduet status`." % full, file=sys.stderr)
             side = "local" if me is lead else "peer"
             try:
                 members_now = node.ctl(side, "member", "list", via=node.name, timeout=args.timeout, grace=1)
@@ -1767,9 +1815,10 @@ def status_voters(node, args, me, why_me, peer, why_peer, rec):
     for side in cut:
         row("peer port of %s" % st[side], "not reached from this host, although its client port answers. Members that cannot reach "
             "each other cannot elect a leader%s" % (" (behind NAT: `etcdduet expand --other-probe HOST:PORT`)" if side == "other" else ""), False)
+    names = [("this node", me), (st["peer"], peer), (st.get("other"), other)]
     for f in up:
         if f["errors"]:
-            row("etcd reports", "; ".join(f["errors"]), False)
+            row("etcd reports", name_alarms(f["errors"], names), False)
     ms = None
     if me:
         token = "%s %s" % (now_utc(), uuid.uuid4().hex)
@@ -1862,9 +1911,10 @@ def cmd_status(args):
             lead_w, follow_w = "peer", "local"
         else:
             row("members", "expected one lead and one follow", False)
+    names = [("%s, the %s" % (name, f["role"]), f) for name, f in (("this node", me), (st["peer"], peer)) if f]
     for f in (me, peer):
         if f and f["errors"]:
-            row("etcd reports", "; ".join(f["errors"]), False)
+            row("etcd reports", name_alarms(f["errors"], names), False)
     if lead_w:
         lead, follow = (me, peer) if lead_w == "local" else (peer, me)
         if not st.get("had_follower"):
@@ -1872,6 +1922,11 @@ def cmd_status(args):
             node.save()
         out["behind"] = max(0, lead["raft_index"] - follow["raft_index"])
         row("the follow is behind by", "%d raft entries (lead at %d)" % (out["behind"], lead["raft_index"]))
+        full = full_of_free_space(node, follow, lead)
+        if full:
+            here, there = "this node", st["peer"]
+            row("the follow's database file", "%s. At the quota the lead refuses writes too. Run %s"
+                % (full, new_copy(node, lead, here if lead is me else there, follow, here if follow is me else there)), False)
         try:
             ms, one = canary(node, lead_w, follow_w, args.timeout)
             out["canary_ms"] = round(ms, 1) if ms is not None else None
@@ -2371,6 +2426,12 @@ def cmd_switch(args):
     rec = gen_record(node, leader_w)
     # a switch to this node that stopped half way has already written its generation
     gen = int(rec.get("gen") or st.get("gen") or 1) + (0 if rec.get("lead") == node.member() and rec.get("how") == "switch" else 1)
+    full = full_of_free_space(node, me, peer)
+    if full:
+        die("nothing changed: this node's database file is %s.\n"
+            "  etcd counts the whole file. As the lead this node could soon refuse writes. Run %s,\n"
+            "  then `switch` again. See \"Database space exceeded\" in docs/operations.md."
+            % (full, new_copy(node, peer, st["peer"], me, "this node")), 1)
     t0 = time.monotonic()
     if me["learner"]:
         # The same proof as in `expand`, before the first change. A switch that stopped with two voters needs no
